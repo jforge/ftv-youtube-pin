@@ -14,6 +14,8 @@ from pathlib import Path
 PACKAGE = "com.amazon.firetv.youtube"
 CINDER_LAST = Path.home() / ".config" / "cinder" / "last"
 PIN_PATH = Path.home() / ".config" / "ftv-youtube-pin" / "pin"
+CONFIG_PATH = Path.home() / ".config" / "ftv-youtube-pin" / "config"
+CONFIG_KEYS = ("profile_index", "profile_name", "pin_file")
 RUNS = Path.home() / "Documents" / "ftv-youtube-pin" / "runs"
 DEFAULT_CINDER = Path.home() / "git-own" / "cinder" / "cinder"
 PHONE_LAYOUT = "123,456,789,_0_"
@@ -35,6 +37,44 @@ def read_pin(pin_file, env):
     if PIN_PATH.is_file():
         return validate_pin(PIN_PATH.read_text(encoding="utf-8"))
     raise ValueError(f"No PIN. Use --pin-file, FTV_PIN or {PIN_PATH}.")
+
+
+def read_config(path=CONFIG_PATH):
+    """key=value lines; '#' starts a comment. Unknown keys are an error."""
+    if not path.is_file():
+        return {}
+    conf = {}
+    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if not sep or key not in CONFIG_KEYS:
+            raise ValueError(f"{path}:{n}: expected one of {', '.join(CONFIG_KEYS)} as key=value.")
+        conf[key] = value.strip()
+    return conf
+
+
+def apply_config(args, conf):
+    """CLI values win; config fills only what the CLI left unset."""
+    for key in CONFIG_KEYS:
+        if getattr(args, key) is None and conf.get(key):
+            setattr(args, key, conf[key])
+    if args.profile_index is not None:
+        try:
+            args.profile_index = int(args.profile_index)
+        except ValueError:
+            raise ValueError("profile_index must be a whole number.") from None
+        if args.profile_index < 1:
+            raise ValueError("profile_index must be 1 or more.")
+    return args
+
+
+def profile_plan(index):
+    """Focus the first profile (6 x LEFT is more than the picker has), then move right."""
+    return (["KEYCODE_DPAD_LEFT"] * 6 + ["KEYCODE_DPAD_RIGHT"] * (index - 1)
+            + ["KEYCODE_DPAD_CENTER"])
 
 
 def keys_plan(pin, enter=False):
@@ -99,6 +139,16 @@ def ip_from_cinder_last(path=CINDER_LAST):
         return ""
     parts = path.read_text(encoding="utf-8").split()
     return parts[0] if parts else ""
+
+
+def ip_from_cinder(cinder, run=subprocess.run):
+    """`cinder ip` prints one address with exit 0; anything else means no answer."""
+    try:
+        result = run([cinder, "ip"], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    words = (result.stdout or "").split()
+    return words[0] if result.returncode == 0 and len(words) == 1 else ""
 
 
 class Device:
@@ -174,11 +224,16 @@ def verdict(focus, before_png, after_png):
 
 def wake_and_connect(args):
     cinder = os.environ.get("CINDER", str(DEFAULT_CINDER))
-    cmd = [cinder, "wake"] + (["--ip", args.ip] if args.ip else [])
+    ip = args.ip
+    if not ip:
+        print(("DRY-RUN " if args.dry_run else "") + f"{cinder} ip")
+        if not args.dry_run:
+            ip = ip_from_cinder(cinder)
+    cmd = [cinder, "wake"] + (["--ip", ip] if ip else [])
     print(("DRY-RUN " if args.dry_run else "") + " ".join(cmd))
     if not args.dry_run:
         subprocess.run(cmd, timeout=180)  # cinder saves the chosen device in its last file
-    ip = args.ip or ip_from_cinder_last() or ("<ip>" if args.dry_run else "")
+    ip = ip or ip_from_cinder_last() or ("<ip>" if args.dry_run else "")
     if not ip:
         raise RuntimeError(f"No device address. Use --ip or run cinder find ({CINDER_LAST}).")
     serial = f"{ip}:{args.serial_port}"
@@ -226,7 +281,9 @@ def main(argv=None):
     p.add_argument("--yes", action="store_true", help="Send the PIN without asking.")
     p.add_argument("--show", action="store_true", help="macOS: open before.png before asking.")
     p.add_argument("--out", help="Run folder. Default: ~/Documents/ftv-youtube-pin/runs/<time>.")
-    p.add_argument("--pin-file", help="File with the PIN (else FTV_PIN, else the config file).")
+    p.add_argument("--pin-file", help="File with the PIN (else FTV_PIN, else the PIN file).")
+    p.add_argument("--profile-index", help="Pick this profile (1 = leftmost) before the PIN.")
+    p.add_argument("--profile-name", help="Label for the profile in the output only.")
     p.add_argument("--method", choices=("keys", "taps", "dpad"), default="keys")
     p.add_argument("--enter", action="store_true", help="Send ENTER after the PIN.")
     p.add_argument("--layout", default=PHONE_LAYOUT, help="dpad keypad rows, '_' = gap.")
@@ -235,6 +292,7 @@ def main(argv=None):
     args = p.parse_args(argv)
 
     try:
+        apply_config(args, read_config())
         pin = read_pin(args.pin_file, os.environ)
         if args.method == "dpad":
             dpad_plan(pin, args.layout, args.start)  # fail on a bad layout before the device
@@ -255,12 +313,21 @@ def main(argv=None):
     nap = (lambda _s: None) if args.dry_run else time.sleep
     nap(args.wait)
     before_png = settle(dev, args, nap)
-    before_xml = dev.capture(out, "before", before_png)
+    before_name = "before"
+    if args.profile_index:
+        label = f" ({args.profile_name})" if args.profile_name else ""
+        print(f"Profile step: profile {args.profile_index}{label}.")
+        dev.capture(out, "picker", before_png)
+        for keycode in profile_plan(args.profile_index):
+            dev.key(keycode, secret=False)
+        before_png = settle(dev, args, nap)
+        before_name = "pin"
+    before_xml = dev.capture(out, before_name, before_png)
 
     if args.dry_run:
         print("DRY-RUN PIN gate: asks the user unless --yes. Shown as if the answer is yes.")
     else:
-        ok_to_send = pin_gate(sys.stdin.isatty(), args.yes, lambda: ask(out / "before.png", args.show))
+        ok_to_send = pin_gate(sys.stdin.isatty(), args.yes, lambda: ask(out / f"{before_name}.png", args.show))
         if not ok_to_send:
             print("PIN not sent. Check before.png by hand.")
             print("REVIEW")

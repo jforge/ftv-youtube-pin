@@ -39,6 +39,75 @@ class PinTest(unittest.TestCase):
         self.assertEqual(m.read_pin(None, {"FTV_PIN": "1111"}), "1111")
 
 
+class ProfileTest(unittest.TestCase):
+    def test_first_profile(self):
+        self.assertEqual(m.profile_plan(1), ["KEYCODE_DPAD_LEFT"] * 6 + ["KEYCODE_DPAD_CENTER"])
+
+    def test_third_profile(self):
+        self.assertEqual(
+            m.profile_plan(3),
+            ["KEYCODE_DPAD_LEFT"] * 6 + ["KEYCODE_DPAD_RIGHT"] * 2 + ["KEYCODE_DPAD_CENTER"],
+        )
+
+
+class ConfigTest(unittest.TestCase):
+    def conf(self, text):
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write(text)
+        self.addCleanup(os.unlink, f.name)
+        return m.read_config(Path(f.name))
+
+    def args(self, argv=()):
+        import argparse
+        ns = argparse.Namespace(profile_index=None, profile_name=None, pin_file=None)
+        for k, v in argv:
+            setattr(ns, k, v)
+        return ns
+
+    def test_parse(self):
+        conf = self.conf("# c\nprofile_index = 2\nprofile_name=Kjell\n\npin_file=~/p\n")
+        self.assertEqual(conf, {"profile_index": "2", "profile_name": "Kjell", "pin_file": "~/p"})
+
+    def test_missing_file(self):
+        self.assertEqual(m.read_config(Path("/nonexistent/ftv/config")), {})
+
+    def test_bad_key(self):
+        with self.assertRaises(ValueError):
+            self.conf("pin=1234\n")  # a PIN never belongs in the config
+
+    def test_cli_wins(self):
+        conf = {"profile_index": "2", "profile_name": "Kjell", "pin_file": "/a"}
+        args = m.apply_config(self.args([("profile_index", "1")]), conf)
+        self.assertEqual((args.profile_index, args.profile_name, args.pin_file), (1, "Kjell", "/a"))
+
+    def test_bad_index(self):
+        for bad in ("0", "x"):
+            with self.assertRaises(ValueError):
+                m.apply_config(self.args([("profile_index", bad)]), {})
+
+
+class FakeRun:
+    def __init__(self, code=0, out="", exc=None):
+        self.code, self.out, self.exc = code, out, exc
+
+    def __call__(self, cmd, **kw):
+        if self.exc:
+            raise self.exc
+        import subprocess
+        return subprocess.CompletedProcess(cmd, self.code, self.out, "")
+
+
+class CinderIpTest(unittest.TestCase):
+    def test_one_ip(self):
+        self.assertEqual(m.ip_from_cinder("c", FakeRun(0, "192.168.178.128\n")), "192.168.178.128")
+
+    def test_fallbacks(self):
+        self.assertEqual(m.ip_from_cinder("c", FakeRun(2, "usage: cinder ...")), "")
+        self.assertEqual(m.ip_from_cinder("c", FakeRun(0, "")), "")
+        self.assertEqual(m.ip_from_cinder("c", FakeRun(0, "1.2.3.4 5.6.7.8")), "")
+        self.assertEqual(m.ip_from_cinder("c", FakeRun(exc=FileNotFoundError())), "")
+
+
 class KeysTest(unittest.TestCase):
     def test_plan(self):
         self.assertEqual(m.keys_plan(PIN), ["KEYCODE_1", "KEYCODE_5", "KEYCODE_9", "KEYCODE_0"])
