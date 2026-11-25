@@ -506,6 +506,7 @@ def enter_pin(dev, pin, args, before_xml):
 
 
 def main(argv=None):
+    sys.stdout.reconfigure(line_buffering=True)  # show progress live, in step with stderr
     p = argparse.ArgumentParser(prog="ftv-youtube-pin", description=__doc__)
     p.add_argument("--ip", help="Fire TV address. Default: cinder ip, else the cinder saved device.")
     p.add_argument("--device", help="Fire TV name in cinder (cinder ip --name NAME).")
@@ -566,8 +567,12 @@ def main(argv=None):
             return 0
     elif ocr:
         def read(png):
-            (out / "ocr-input.png").write_bytes(png)
-            return run_ocr(ocr, out / "ocr-input.png")
+            tmp = out / ".ocr-input.png"  # the step screenshot is saved by flow(); no second copy
+            tmp.write_bytes(png)
+            try:
+                return run_ocr(ocr, tmp)
+            finally:
+                tmp.unlink(missing_ok=True)
 
         done = flow(dev, pin, args, out, lambda: settle(dev, args, nap), read)
         if not isinstance(done, tuple):
