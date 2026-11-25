@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Wake the Fire TV Cube, start YouTube and enter the parent PIN."""
 import argparse
+import hashlib
 import os
 import re
 import subprocess
@@ -124,8 +125,10 @@ class Device:
         if not self.dry_run:
             time.sleep(KEY_DELAY)
 
-    def capture(self, folder, name):
-        png = self.run(["exec-out", "screencap", "-p"], binary=True)
+    def screencap(self):
+        return self.run(["exec-out", "screencap", "-p"], binary=True)
+
+    def capture(self, folder, name, png):
         remote = f"/sdcard/{name}.xml"
         self.run(["shell", "uiautomator", "dump", remote])
         self.run(["pull", remote, str(folder / f"{name}.xml")])
@@ -133,6 +136,40 @@ class Device:
             return ""
         (folder / f"{name}.png").write_bytes(png)
         return (folder / f"{name}.xml").read_text(encoding="utf-8", errors="replace")
+
+
+def wait_settled(grab, timeout, interval=2.0, sleep=time.sleep, now=time.monotonic):
+    """Grab frames until two in a row have the same md5. Returns (png, settled)."""
+    end = now() + timeout
+    png = grab()
+    while True:
+        if now() >= end:
+            return png, False
+        sleep(interval)
+        prev, png = png, grab()
+        if md5(prev) == md5(png):
+            return png, True
+
+
+def md5(data):
+    return hashlib.md5(data).hexdigest()
+
+
+def pin_gate(is_tty, yes, ask):
+    """True when the PIN may be sent. ask() returns the user's answer."""
+    if yes:
+        return True
+    if not is_tty:
+        return False
+    return ask().strip().lower() in ("y", "yes")
+
+
+def verdict(focus, before_png, after_png):
+    if not focus.startswith(PACKAGE):
+        return False, f"Focus is {focus or 'unknown'}, not {PACKAGE}."
+    if md5(before_png) == md5(after_png):
+        return False, "The screen did not change after the PIN."
+    return True, "YouTube has focus and the screen changed after the PIN."
 
 
 def wake_and_connect(args):
@@ -183,7 +220,11 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="ftv-youtube-pin", description=__doc__)
     p.add_argument("--ip", help="Fire TV address. Default: the cinder saved device.")
     p.add_argument("--serial-port", type=int, default=5555)
-    p.add_argument("--wait", type=float, default=5.0, help="Seconds to wait after start.")
+    p.add_argument("--wait", type=float, default=5.0, help="Minimum seconds after start.")
+    p.add_argument("--settle-timeout", type=float, default=60.0,
+                   help="Max seconds to wait for two equal screenshots in a row.")
+    p.add_argument("--yes", action="store_true", help="Send the PIN without asking.")
+    p.add_argument("--show", action="store_true", help="macOS: open before.png before asking.")
     p.add_argument("--out", help="Run folder. Default: ~/Documents/ftv-youtube-pin/runs/<time>.")
     p.add_argument("--pin-file", help="File with the PIN (else FTV_PIN, else the config file).")
     p.add_argument("--method", choices=("keys", "taps", "dpad"), default="keys")
@@ -208,24 +249,48 @@ def main(argv=None):
     print(f"Run folder: {out}")
 
     dev = Device(wake_and_connect(args), args.dry_run)
+    dev.run(["shell", "am", "force-stop", PACKAGE])  # a hung Cobalt stays gray until killed
     dev.run(["shell", "monkey", "-p", PACKAGE, "1"])
-    print(f"Wait {args.wait:g} s.")
-    if not args.dry_run:
-        time.sleep(args.wait)
-    before_xml = dev.capture(out, "before")
+    print(f"Wait {args.wait:g} s, then until the screen is settled.")
+    nap = (lambda _s: None) if args.dry_run else time.sleep
+    nap(args.wait)
+    before_png = settle(dev, args, nap)
+    before_xml = dev.capture(out, "before", before_png)
+
+    if args.dry_run:
+        print("DRY-RUN PIN gate: asks the user unless --yes. Shown as if the answer is yes.")
+    else:
+        ok_to_send = pin_gate(sys.stdin.isatty(), args.yes, lambda: ask(out / "before.png", args.show))
+        if not ok_to_send:
+            print("PIN not sent. Check before.png by hand.")
+            print("REVIEW")
+            return 3
     enter_pin(dev, pin, args, before_xml)
-    if not args.dry_run:
-        time.sleep(1)
-    dev.capture(out, "after")
+    after_png = settle(dev, args, nap)
+    dev.capture(out, "after", after_png)
     focus = focus_from_dumpsys(dev.run(["shell", "dumpsys", "window"]))
     if args.dry_run:
         print("DRY-RUN done. No device was used.")
         return 0
-    ok = focus.startswith(PACKAGE)
+    ok, reason = verdict(focus, before_png, after_png)
     print(f"Focus: {focus or 'unknown'}")
+    print(reason)
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 
+
+def settle(dev, args, nap):
+    png, settled = wait_settled(dev.screencap, args.settle_timeout, sleep=nap)
+    if not settled:
+        print(f"The screen did not settle in {args.settle_timeout:g} s. Using the last frame.")
+    return png
+
+
+def ask(png_path, show):
+    print(f"Screenshot: {png_path}")
+    if show and sys.platform == "darwin":
+        subprocess.run(["open", str(png_path)])
+    return input("Is the PIN keypad on screen? [y/N] ")
 
 if __name__ == "__main__":
     try:

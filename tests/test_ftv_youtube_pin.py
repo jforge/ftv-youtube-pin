@@ -82,5 +82,68 @@ class FocusTest(unittest.TestCase):
         self.assertEqual(m.focus_from_dumpsys("mCurrentFocus=null"), "")
 
 
+class FakeClock:
+    def __init__(self):
+        self.t = 0.0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.t += seconds
+
+
+def frames(*items):
+    it = iter(items)
+    return lambda: next(it)
+
+
+class SettleTest(unittest.TestCase):
+    def test_settles_on_two_equal_frames(self):
+        clock = FakeClock()
+        png, settled = m.wait_settled(frames(b"a", b"b", b"c", b"c", b"x"), 60,
+                                      sleep=clock.sleep, now=clock.now)
+        self.assertEqual((png, settled), (b"c", True))
+        self.assertEqual(clock.t, 6.0)
+
+    def test_timeout_returns_last_frame(self):
+        clock = FakeClock()
+        png, settled = m.wait_settled(frames(*(bytes([i]) for i in range(100))), 5,
+                                      sleep=clock.sleep, now=clock.now)
+        self.assertFalse(settled)
+        self.assertEqual(png, bytes([3]))  # frames at t=0,2,4,6; stop at 6 >= 5
+
+
+class GateTest(unittest.TestCase):
+    def never(self):
+        raise AssertionError("must not ask")
+
+    def test_yes_skips_question(self):
+        self.assertTrue(m.pin_gate(False, True, self.never))
+        self.assertTrue(m.pin_gate(True, True, self.never))
+
+    def test_no_tty_no_yes_skips_pin(self):
+        self.assertFalse(m.pin_gate(False, False, self.never))
+
+    def test_answers(self):
+        for answer, want in (("y", True), ("YES\n", True), ("", False), ("n", False), ("x", False)):
+            self.assertEqual(m.pin_gate(True, False, lambda: answer), want, answer)
+
+
+class VerdictTest(unittest.TestCase):
+    def test_pass(self):
+        self.assertTrue(m.verdict("com.amazon.firetv.youtube", b"a", b"b")[0])
+
+    def test_same_screen_fails(self):
+        ok, reason = m.verdict("com.amazon.firetv.youtube", b"a", b"a")
+        self.assertFalse(ok)
+        self.assertIn("did not change", reason)
+
+    def test_wrong_focus_fails(self):
+        ok, reason = m.verdict("com.amazon.tv.launcher", b"a", b"b")
+        self.assertFalse(ok)
+        self.assertIn("com.amazon.tv.launcher", reason)
+
+
 if __name__ == "__main__":
     unittest.main()
