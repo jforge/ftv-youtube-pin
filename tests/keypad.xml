@@ -1,0 +1,16 @@
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node text="" content-desc="" bounds="[0,0][1920,1080]">
+    <node text="1" content-desc="" bounds="[100,100][200,200]" />
+    <node text="2" content-desc="" bounds="[200,100][300,200]" />
+    <node text="3" content-desc="" bounds="[300,100][400,200]" />
+    <node text="" content-desc="4" bounds="[100,200][200,300]" />
+    <node text="5" content-desc="" bounds="[200,200][300,300]" />
+    <node text="6" content-desc="" bounds="[300,200][400,300]" />
+    <node text="7" content-desc="" bounds="[100,300][200,400]" />
+    <node text="8" content-desc="" bounds="[200,300][300,400]" />
+    <node text="9" content-desc="" bounds="[300,300][400,400]" />
+    <node text="0" content-desc="" bounds="[200,400][300,500]" />
+    <node text="12" content-desc="" bounds="[0,0][10,10]" />
+  </node>
+</hierarchy>

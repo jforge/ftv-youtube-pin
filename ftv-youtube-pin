@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Wake the Fire TV Cube, start YouTube and enter the parent PIN."""
+import argparse
+import os
+import re
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from datetime import datetime
+from pathlib import Path
+
+PACKAGE = "com.amazon.firetv.youtube"
+CINDER_LAST = Path.home() / ".config" / "cinder" / "last"
+PIN_PATH = Path.home() / ".config" / "ftv-youtube-pin" / "pin"
+RUNS = Path.home() / "Documents" / "ftv-youtube-pin" / "runs"
+DEFAULT_CINDER = Path.home() / "git-own" / "cinder" / "cinder"
+PHONE_LAYOUT = "123,456,789,_0_"
+KEY_DELAY = 0.4
+
+
+def validate_pin(text):
+    pin = (text or "").strip()
+    if not re.fullmatch(r"[0-9]{4}", pin):
+        raise ValueError("The PIN must be exactly 4 digits.")
+    return pin
+
+
+def read_pin(pin_file, env):
+    if pin_file:
+        return validate_pin(Path(pin_file).expanduser().read_text(encoding="utf-8"))
+    if env.get("FTV_PIN"):
+        return validate_pin(env["FTV_PIN"])
+    if PIN_PATH.is_file():
+        return validate_pin(PIN_PATH.read_text(encoding="utf-8"))
+    raise ValueError(f"No PIN. Use --pin-file, FTV_PIN or {PIN_PATH}.")
+
+
+def keys_plan(pin, enter=False):
+    keys = [f"KEYCODE_{d}" for d in pin]
+    return keys + ["KEYCODE_ENTER"] if enter else keys
+
+
+def parse_layout(text):
+    return [list(row) for row in text.split(",")]
+
+
+def find_cell(layout, digit):
+    for r, row in enumerate(layout):
+        if digit in row:
+            return r, row.index(digit)
+    raise ValueError(f"Digit {digit} is not in the keypad layout.")
+
+
+def dpad_plan(pin, layout=PHONE_LAYOUT, start="1", enter=False):
+    grid = parse_layout(layout)
+    r, c = find_cell(grid, start)
+    keys = []
+    for d in pin:
+        tr, tc = find_cell(grid, d)
+        # shortcut: rows first, then columns; a gap cell ("_") on the way is not avoided.
+        keys += ["KEYCODE_DPAD_DOWN" if tr > r else "KEYCODE_DPAD_UP"] * abs(tr - r)
+        keys += ["KEYCODE_DPAD_RIGHT" if tc > c else "KEYCODE_DPAD_LEFT"] * abs(tc - c)
+        keys.append("KEYCODE_DPAD_CENTER")
+        r, c = tr, tc
+    return keys + ["KEYCODE_ENTER"] if enter else keys
+
+
+def digit_centres(xml_text):
+    centres = {}
+    for node in ET.fromstring(xml_text).iter("node"):
+        for label in (node.get("text", ""), node.get("content-desc", "")):
+            label = label.strip()
+            if re.fullmatch(r"[0-9]", label) and label not in centres:
+                x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds", "")))
+                centres[label] = ((x1 + x2) // 2, (y1 + y2) // 2)
+    return centres
+
+
+def taps_plan(pin, xml_text):
+    centres = digit_centres(xml_text)
+    missing = sorted(set(pin) - set(centres))
+    if missing:
+        raise ValueError(
+            f"The UI dump has no keypad node for {len(missing)} PIN digit(s). "
+            "YouTube draws its UI on a GL surface; use --method keys or dpad."
+        )
+    return [centres[d] for d in pin]
+
+
+def focus_from_dumpsys(text):
+    match = re.search(r"mCurrentFocus=Window\{\S+ \S+ ([^\s}/]+)", text)
+    return match.group(1) if match else ""
+
+
+def ip_from_cinder_last(path=CINDER_LAST):
+    if not path.is_file():
+        return ""
+    parts = path.read_text(encoding="utf-8").split()
+    return parts[0] if parts else ""
+
+
+class Device:
+    def __init__(self, serial, dry_run):
+        self.serial = serial
+        self.dry_run = dry_run
+
+    def run(self, args, secret=False, binary=False, check=True):
+        shown = "adb -s " + self.serial + " " + (
+            "shell input <PIN step masked>" if secret else " ".join(args)
+        )
+        print(("DRY-RUN " if self.dry_run else "") + shown)
+        if self.dry_run:
+            return b"" if binary else ""
+        result = subprocess.run(
+            ["adb", "-s", self.serial, *args], capture_output=True, timeout=30
+        )
+        if check and result.returncode != 0:
+            raise RuntimeError(f"adb failed: {result.stderr.decode(errors='replace').strip()}")
+        return result.stdout if binary else result.stdout.decode(errors="replace")
+
+    def key(self, keycode, secret=True):
+        self.run(["shell", "input", "keyevent", keycode], secret=secret)
+        if not self.dry_run:
+            time.sleep(KEY_DELAY)
+
+    def capture(self, folder, name):
+        png = self.run(["exec-out", "screencap", "-p"], binary=True)
+        remote = f"/sdcard/{name}.xml"
+        self.run(["shell", "uiautomator", "dump", remote])
+        self.run(["pull", remote, str(folder / f"{name}.xml")])
+        if self.dry_run:
+            return ""
+        (folder / f"{name}.png").write_bytes(png)
+        return (folder / f"{name}.xml").read_text(encoding="utf-8", errors="replace")
+
+
+def wake_and_connect(args):
+    cinder = os.environ.get("CINDER", str(DEFAULT_CINDER))
+    cmd = [cinder, "wake"] + (["--ip", args.ip] if args.ip else [])
+    print(("DRY-RUN " if args.dry_run else "") + " ".join(cmd))
+    if not args.dry_run:
+        subprocess.run(cmd, timeout=180)  # cinder saves the chosen device in its last file
+    ip = args.ip or ip_from_cinder_last() or ("<ip>" if args.dry_run else "")
+    if not ip:
+        raise RuntimeError(f"No device address. Use --ip or run cinder find ({CINDER_LAST}).")
+    serial = f"{ip}:{args.serial_port}"
+    print(("DRY-RUN " if args.dry_run else "") + f"adb connect {serial}")
+    if args.dry_run:
+        return serial
+    subprocess.run(["adb", "connect", serial], capture_output=True, timeout=30)
+    state = subprocess.run(
+        ["adb", "-s", serial, "get-state"], capture_output=True, text=True, timeout=30
+    )
+    state_text = (state.stdout or state.stderr).strip()
+    if "unauthorized" in state_text:
+        raise RuntimeError(f"ADB on {serial} is unauthorized. Tap Allow on the TV, then run again.")
+    if state_text != "device":
+        raise RuntimeError(f"ADB state for {serial} is '{state_text}', not 'device'.")
+    return serial
+
+
+def enter_pin(dev, pin, args, before_xml):
+    if args.method == "taps":
+        if dev.dry_run:
+            print("DRY-RUN taps: centres come from the first UI dump; one input tap per digit")
+            return
+        for x, y in taps_plan(pin, before_xml):
+            dev.run(["shell", "input", "tap", str(x), str(y)], secret=True)
+            time.sleep(KEY_DELAY)
+        if args.enter:
+            dev.key("KEYCODE_ENTER", secret=False)
+        return
+    if args.method == "dpad":
+        plan = dpad_plan(pin, args.layout, args.start, args.enter)
+    else:
+        plan = keys_plan(pin, args.enter)
+    for keycode in plan:
+        dev.key(keycode)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="ftv-youtube-pin", description=__doc__)
+    p.add_argument("--ip", help="Fire TV address. Default: the cinder saved device.")
+    p.add_argument("--serial-port", type=int, default=5555)
+    p.add_argument("--wait", type=float, default=5.0, help="Seconds to wait after start.")
+    p.add_argument("--out", help="Run folder. Default: ~/Documents/ftv-youtube-pin/runs/<time>.")
+    p.add_argument("--pin-file", help="File with the PIN (else FTV_PIN, else the config file).")
+    p.add_argument("--method", choices=("keys", "taps", "dpad"), default="keys")
+    p.add_argument("--enter", action="store_true", help="Send ENTER after the PIN.")
+    p.add_argument("--layout", default=PHONE_LAYOUT, help="dpad keypad rows, '_' = gap.")
+    p.add_argument("--start", default="1", help="dpad: digit that has focus at start.")
+    p.add_argument("--dry-run", action="store_true", help="Print the adb commands only.")
+    args = p.parse_args(argv)
+
+    try:
+        pin = read_pin(args.pin_file, os.environ)
+        if args.method == "dpad":
+            dpad_plan(pin, args.layout, args.start)  # fail on a bad layout before the device
+    except (ValueError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    print("PIN loaded: ****")
+
+    out = Path(args.out).expanduser() if args.out else RUNS / datetime.now().strftime("%Y%m%d-%H%M%S")
+    if not args.dry_run:
+        out.mkdir(parents=True, exist_ok=True)
+    print(f"Run folder: {out}")
+
+    dev = Device(wake_and_connect(args), args.dry_run)
+    dev.run(["shell", "monkey", "-p", PACKAGE, "1"])
+    print(f"Wait {args.wait:g} s.")
+    if not args.dry_run:
+        time.sleep(args.wait)
+    before_xml = dev.capture(out, "before")
+    enter_pin(dev, pin, args, before_xml)
+    if not args.dry_run:
+        time.sleep(1)
+    dev.capture(out, "after")
+    focus = focus_from_dumpsys(dev.run(["shell", "dumpsys", "window"]))
+    if args.dry_run:
+        print("DRY-RUN done. No device was used.")
+        return 0
+    ok = focus.startswith(PACKAGE)
+    print(f"Focus: {focus or 'unknown'}")
+    print("PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
