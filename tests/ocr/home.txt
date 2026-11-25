@@ -1,0 +1,25 @@
+0.032	0.202	0.017	0.034	Q
+0.031	0.780	0.022	0.026	((0))
+0.097	0.077	0.055	0.034	Suche
+0.081	0.168	0.076	0.031	Empfohlen
+0.674	0.253	0.108	0.070	Relaxing
+0.666	0.312	0.148	0.050	NIGHT JAZZ
+0.708	0.377	0.086	0.013	. UNWIND • ENJOY
+0.413	0.563	0.035	0.023	43:24
+0.782	0.563	0.058	0.023	S 1:00:27
+0.080	0.628	0.366	0.036	Yakushima - Insel des mystischen Waldes |
+0.079	0.667	0.312	0.044	Phänomenale Natur | ARTE Fernweh
+0.080	0.721	0.084	0.021	ARTE Fernweh
+0.080	0.755	0.172	0.023	1 Mio. Aufrufe • vor 2 Monaten
+0.080	0.837	0.087	0.026	Neu für dich
+0.474	0.625	0.269	0.042	Relaxing Night Jazz J Smooth
+0.475	0.667	0.363	0.044	Instrumental Music For Sleep & City Lights
+0.474	0.721	0.122	0.026	Golden Midnight Jazz
+0.472	0.755	0.183	0.023	462.162 Aufrufe • vor 2 Monaten
+0.430	0.912	0.073	0.027	DisNEy: PIXAR
+0.385	0.935	0.163	0.041	WALL•E
+0.868	0.074	0.077	0.043	Premium
+0.866	0.630	0.132	0.029	Ich verstecke m
+0.868	0.674	0.131	0.029	der Kälte in ein‹
+0.866	0.721	0.103	0.024	Simple Forest Life
+0.869	0.755	0.129	0.023	4K 529.794 Aufrufe • v

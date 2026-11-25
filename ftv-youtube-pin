@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Wake the Fire TV Cube, start YouTube and enter the parent PIN."""
 import argparse
+import difflib
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -15,7 +17,8 @@ PACKAGE = "com.amazon.firetv.youtube"
 CINDER_LAST = Path.home() / ".config" / "cinder" / "last"
 PIN_PATH = Path.home() / ".config" / "ftv-youtube-pin" / "pin"
 CONFIG_PATH = Path.home() / ".config" / "ftv-youtube-pin" / "config"
-CONFIG_KEYS = ("profile_index", "profile_name", "pin_file")
+CONFIG_KEYS = ("profile", "profile_index", "pin_file", "device")
+CONFIG_ALIASES = {"profile_name": "profile"}  # key of version 0.2
 RUNS = Path.home() / "Documents" / "ftv-youtube-pin" / "runs"
 DEFAULT_CINDER = Path.home() / "git-own" / "cinder" / "cinder"
 PHONE_LAYOUT = "123,456,789,_0_"
@@ -49,7 +52,7 @@ def read_config(path=CONFIG_PATH):
         if not line or line.startswith("#"):
             continue
         key, sep, value = line.partition("=")
-        key = key.strip()
+        key = CONFIG_ALIASES.get(key.strip(), key.strip())
         if not sep or key not in CONFIG_KEYS:
             raise ValueError(f"{path}:{n}: expected one of {', '.join(CONFIG_KEYS)} as key=value.")
         conf[key] = value.strip()
@@ -141,10 +144,11 @@ def ip_from_cinder_last(path=CINDER_LAST):
     return parts[0] if parts else ""
 
 
-def ip_from_cinder(cinder, run=subprocess.run):
-    """`cinder ip` prints one address with exit 0; anything else means no answer."""
+def ip_from_cinder(cinder, run=subprocess.run, name=None):
+    """`cinder ip [--name NAME]` prints one address with exit 0; anything else means no answer."""
     try:
-        result = run([cinder, "ip"], capture_output=True, text=True, timeout=60)
+        result = run([cinder, "ip"] + (["--name", name] if name else []),
+                     capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     words = (result.stdout or "").split()
@@ -233,13 +237,232 @@ def verdict(focus, before_png, after_png):
     return True, "YouTube has focus and the screen changed after the PIN."
 
 
+# --- Screen reading (OCR) -------------------------------------------------
+# adb cannot read YouTube text: Cobalt draws into one GL surface, so the UI dump
+# is empty. We read the screenshot with the macOS Vision framework instead.
+
+OCR_SRC = Path(__file__).resolve().parent / "ocr" / "ocr.swift"
+OCR_CACHE = Path.home() / ".cache" / "ftv-youtube-pin"
+MAX_STEPS = 4
+MATCH_MIN = 0.6   # lowest fuzzy score that counts as a match
+MATCH_GAP = 0.1   # the best match must beat the second best by this much
+
+# Markers per screen. "line" markers must be the whole line, "part" markers a part of it.
+MARKERS = {
+    "pin": {"part": ("elterncode", "parent code", "enter your pin")},
+    "signed_out": {"part": ("erste schritte", "get started", "mit dem smartphone anmelden",
+                            "sign in with your phone"), "line": ("sign in", "anmelden")},
+    "picker": {"part": ("als gast ansehen", "watch as guest", "wer schaut", "who's watching",
+                        "who is watching"), "line": ("konto hinzufügen", "add account")},
+}
+HOME_SEARCH = {"suche", "search"}
+HOME_TABS = {"empfohlen", "home", "recommended", "startseite"}
+OCR_FOLD = str.maketrans({"3": "e", "0": "o", "1": "l", "I": "l", "|": "l",
+                          "Ǝ": "e", "Ɔ": "c", "Ɐ": "a"})
+
+
+def ocr_command(src=OCR_SRC, cache=OCR_CACHE, which=shutil.which, run=subprocess.run):
+    """The OCR helper as an argv list, or None when this Mac cannot run it."""
+    if not src.is_file():
+        return None
+    binary = cache / f"ocr-{hashlib.sha256(src.read_bytes()).hexdigest()[:12]}"
+    if binary.is_file():
+        return [str(binary)]
+    if which("swiftc"):
+        tmp = binary.with_name(binary.name + ".tmp")
+        try:
+            cache.mkdir(parents=True, exist_ok=True)
+            done = run(["swiftc", "-O", str(src), "-o", str(tmp)], capture_output=True, timeout=600)
+            if done.returncode == 0:
+                tmp.replace(binary)
+                return [str(binary)]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return ["swift", str(src)] if which("swift") else None
+
+
+def parse_ocr(text):
+    """Helper output per line: minX, top, width, height (0..1, top-left origin), text."""
+    lines = []
+    for row in text.splitlines():
+        parts = row.split("\t", 4)
+        if len(parts) == 5:
+            lines.append((*map(float, parts[:4]), parts[4].strip()))
+    return lines
+
+
+def run_ocr(cmd, png_path):
+    """OCR lines of one screenshot. An OCR error gives no lines, so the screen is 'unknown'."""
+    try:
+        done = subprocess.run(cmd + [str(png_path)], capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"Warning: OCR failed: {error}", file=sys.stderr)
+        return []
+    if done.returncode != 0:
+        print(f"Warning: OCR failed: {done.stderr.strip()}", file=sys.stderr)
+        return []
+    return parse_ocr(done.stdout)
+
+
+def has_marker(lines, kind):
+    texts = [ln[4].lower() for ln in lines]
+    marks = MARKERS[kind]
+    return (any(m in t for t in texts for m in marks.get("part", ()))
+            or any(t in marks.get("line", ()) for t in texts))
+
+
+def classify(lines):
+    """picker | pin | home | signed_out | unknown.
+    The sign-in screen also shows 'Als Gast ansehen', so signed_out is checked before picker."""
+    for kind in ("pin", "signed_out", "picker"):
+        if has_marker(lines, kind):
+            return kind
+    texts = {ln[4].lower() for ln in lines}
+    return "home" if texts & HOME_SEARCH and texts & HOME_TABS else "unknown"
+
+
+def picker_profiles(lines):
+    """Profile names, left to right: the labels on the same row as 'Add account'."""
+    anchor = next((ln for ln in lines if ln[4].lower() in MARKERS["picker"]["line"]), None)
+    if not anchor:
+        return []
+    top, bottom = anchor[1], anchor[1] + anchor[3]
+    row = [ln for ln in lines
+           if ln is not anchor and top <= ln[1] + ln[3] / 2 <= bottom
+           and not ln[4].startswith("@") and ln[4].lower() != "youtube premium"]
+    return [ln[4] for ln in sorted(row)]
+
+
+def normalize(text):
+    """(words, cut): folded lower-case words, and True when OCR cut the text with '...'."""
+    cut = text.rstrip().endswith(("…", "..."))
+    text = text.translate(OCR_FOLD).lower().replace("…", " ").replace("...", " ")
+    return text.split(), cut
+
+
+def match_score(query, label):
+    """0..1, word by word, so 'Alchemist' finds 'Ǝdge Ɔase Ɐlchemist'.
+    When OCR cut the label with '...', its last word is compared with the start of the query word."""
+    qwords, _ = normalize(query)
+    lwords, cut = normalize(label)
+    if not qwords or not lwords:
+        return 0.0
+
+    def word(q, i):
+        w = lwords[i]
+        if cut and i == len(lwords) - 1 and len(w) >= 3:
+            q = q[:len(w)]
+        return difflib.SequenceMatcher(None, q, w).ratio()
+
+    per_word = sum(max(word(q, i) for i in range(len(lwords))) for q in qwords) / len(qwords)
+    whole = difflib.SequenceMatcher(None, " ".join(qwords), " ".join(lwords)).ratio()
+    return max(per_word, whole)
+
+
+def choose_profile(names, query):
+    """(index from 1, None) for the one clear best match, else (None, reason)."""
+    scored = sorted(((match_score(query, n), i) for i, n in enumerate(names, 1)), reverse=True)
+    listing = ", ".join(f"{i}={n}" for i, n in enumerate(names, 1)) or "none"
+    if not scored or scored[0][0] < MATCH_MIN:
+        return None, f"No profile matches '{query}'. Profiles read on screen: {listing}."
+    if len(scored) > 1 and scored[0][0] - scored[1][0] < MATCH_GAP:
+        return None, f"'{query}' matches more than one profile. Profiles read on screen: {listing}."
+    return scored[0][1], None
+
+
+def pin_screen_name(lines):
+    """The account name on the PIN screen: the line just above the e-mail line."""
+    mail = next((ln for ln in lines if "@" in ln[4] and "." in ln[4]), None)
+    if not mail:
+        return ""
+    above = [ln for ln in lines if ln[1] < mail[1] and abs(ln[0] - mail[0]) < 0.05]
+    return max(above, key=lambda ln: ln[1])[4] if above else ""
+
+
+def save_stage(out, n, state, png, lines):
+    (out / f"{n:02d}-{state}.png").write_bytes(png)
+    (out / f"{n:02d}-{state}.ocr.txt").write_text(
+        "".join(f"{x:.3f}\t{y:.3f}\t{w:.3f}\t{h:.3f}\t{t}\n" for x, y, w, h, t in lines),
+        encoding="utf-8")
+
+
+def result(word, code, reason=""):
+    if reason:
+        print(reason)
+    print(word)
+    return code
+
+
+def flow(dev, pin, args, out, settle_fn, read):
+    """Walk the screens by OCR. Returns an exit code, or ("legacy", png, picked)
+    when a screen is unknown before the PIN; then the question-based path takes over."""
+    png = settle_fn()
+    picked = pin_sent = False
+    pin_png = b""
+    for n in range(1, MAX_STEPS + 1):
+        lines = read(png)
+        state = classify(lines)
+        save_stage(out, n, state, png, lines)
+        print(f"Step {n}: the screen is '{state}' ({n:02d}-{state}.png).")
+        if args.list_profiles and state != "picker":
+            return result("REVIEW", 3, "No profile picker on screen, so there is no profile list.")
+        if state == "picker":
+            if picked:
+                return result("FAIL", 1, "The picker is still on screen after the selection.")
+            names = picker_profiles(lines)
+            for i, name in enumerate(names, 1):
+                print(f"  Profile {i}: {name}")
+            if args.list_profiles:
+                return 0
+            index = args.profile_index or 1
+            if args.profile and not args.profile_index:
+                index, reason = choose_profile(names, args.profile)
+                if not index:
+                    return result("FAIL", 1, reason + " No key was sent.")
+            print(f"Select profile {index}.")
+            for keycode in profile_plan(index):
+                dev.key(keycode, secret=False)
+            picked = True
+        elif state == "pin":
+            if pin_sent:
+                return result("FAIL", 1, "The PIN screen is still there after the PIN. Is the PIN right?")
+            name = pin_screen_name(lines)
+            print(f"PIN screen for: {name or 'name not read'}")
+            if args.profile and match_score(args.profile, name) < MATCH_MIN:
+                dev.key("KEYCODE_BACK", secret=False)
+                return result("FAIL", 1, f"The PIN screen is not for '{args.profile}'. "
+                                         "The PIN was not sent.")
+            enter_pin(dev, pin, args, "")
+            pin_sent, pin_png = True, png
+        elif state == "home":
+            note = "" if pin_sent else " No PIN was asked."
+            return result("PASS", 0, "The YouTube home screen is on screen." + note)
+        elif state == "signed_out":
+            return result("REVIEW", 3, "YouTube is signed out. Sign in on the TV first.")
+        elif pin_sent:
+            focus = focus_from_dumpsys(dev.run(["shell", "dumpsys", "window"]))
+            ok, reason = verdict(focus, pin_png, png)
+            return result("PASS" if ok else "FAIL", 0 if ok else 1, reason)
+        else:
+            return "legacy", png, picked
+        png = settle_fn()
+    return result("FAIL", 1, f"No home screen after {MAX_STEPS} steps.")
+
+
 def wake_and_connect(args):
     cinder = os.environ.get("CINDER", str(DEFAULT_CINDER))
     ip = args.ip
     if not ip:
-        print(("DRY-RUN " if args.dry_run else "") + f"{cinder} ip")
+        name = ["--name", args.device] if args.device else []
+        print(("DRY-RUN " if args.dry_run else "") + " ".join([cinder, "ip", *name]))
+        if args.dry_run and args.device:
+            ip = f"<ip of {args.device}>"
         if not args.dry_run:
-            ip = ip_from_cinder(cinder)
+            ip = ip_from_cinder(cinder, name=args.device)
+            if args.device and not ip:
+                raise RuntimeError(
+                    f"'cinder ip --name {args.device}' gave no single address. "
+                    "Check the device name. An old cinder does not know --name yet.")
     cmd = [cinder, "wake"] + (["--ip", ip] if ip else [])
     print(("DRY-RUN " if args.dry_run else "") + " ".join(cmd))
     if not args.dry_run:
@@ -284,17 +507,22 @@ def enter_pin(dev, pin, args, before_xml):
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog="ftv-youtube-pin", description=__doc__)
-    p.add_argument("--ip", help="Fire TV address. Default: the cinder saved device.")
+    p.add_argument("--ip", help="Fire TV address. Default: cinder ip, else the cinder saved device.")
+    p.add_argument("--device", help="Fire TV name in cinder (cinder ip --name NAME).")
     p.add_argument("--serial-port", type=int, default=5555)
     p.add_argument("--wait", type=float, default=5.0, help="Minimum seconds after start.")
     p.add_argument("--settle-timeout", type=float, default=60.0,
                    help="Max seconds to wait for two equal screenshots in a row.")
-    p.add_argument("--yes", action="store_true", help="Send the PIN without asking.")
-    p.add_argument("--show", action="store_true", help="macOS: open before.png before asking.")
+    p.add_argument("--yes", action="store_true", help="No OCR: send the PIN without asking.")
+    p.add_argument("--show", action="store_true", help="macOS: open the screenshot before asking.")
     p.add_argument("--out", help="Run folder. Default: ~/Documents/ftv-youtube-pin/runs/<time>.")
     p.add_argument("--pin-file", help="File with the PIN (else FTV_PIN, else the PIN file).")
-    p.add_argument("--profile-index", help="Pick this profile (1 = leftmost) before the PIN.")
-    p.add_argument("--profile-name", help="Label for the profile in the output only.")
+    p.add_argument("--profile", "--profile-name", dest="profile",
+                   help="Profile name to pick (fuzzy match on the screen text). Default: the first.")
+    p.add_argument("--profile-index", help="Pick this profile (1 = leftmost). Wins over --profile.")
+    p.add_argument("--list-profiles", action="store_true",
+                   help="Start YouTube, print the profiles on the picker, send no key.")
+    p.add_argument("--no-ocr", action="store_true", help="Do not read the screen; ask instead.")
     p.add_argument("--method", choices=("keys", "taps", "dpad"), default="keys")
     p.add_argument("--enter", action="store_true", help="Send ENTER after the PIN.")
     p.add_argument("--layout", default=PHONE_LAYOUT, help="dpad keypad rows, '_' = gap.")
@@ -304,13 +532,20 @@ def main(argv=None):
 
     try:
         apply_config(args, read_config())
-        pin = read_pin(args.pin_file, os.environ)
-        if args.method == "dpad":
+        pin = "" if args.list_profiles else read_pin(args.pin_file, os.environ)
+        if args.method == "dpad" and pin:
             dpad_plan(pin, args.layout, args.start)  # fail on a bad layout before the device
+        ocr = None if args.no_ocr or args.method == "taps" else ocr_command()
+        if not ocr and (args.list_profiles or (args.profile and not args.profile_index)):
+            raise ValueError("Screen reading (OCR) is off or not available, so --list-profiles and "
+                             "--profile NAME do not work. Use --profile-index N. "
+                             "OCR needs macOS with swift (xcode-select --install).")
     except (ValueError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    print("PIN loaded: ****")
+    if pin:
+        print("PIN loaded: ****")
+    print("Screen reading: " + (f"OCR ({ocr[0]})" if ocr else "off, the script asks instead"))
 
     out = Path(args.out).expanduser() if args.out else RUNS / datetime.now().strftime("%Y%m%d-%H%M%S")
     if not args.dry_run:
@@ -323,11 +558,32 @@ def main(argv=None):
     print(f"Wait {args.wait:g} s, then until the screen is settled.")
     nap = (lambda _s: None) if args.dry_run else time.sleep
     nap(args.wait)
-    before_png = settle(dev, args, nap)
+    picked = False
+    if ocr and args.dry_run:
+        print("DRY-RUN OCR: read each settled screen. picker -> select profile, pin -> send PIN, "
+              "home -> PASS, signed out -> REVIEW, unknown -> ask as below.")
+        if args.list_profiles:
+            return 0
+    elif ocr:
+        def read(png):
+            (out / "ocr-input.png").write_bytes(png)
+            return run_ocr(ocr, out / "ocr-input.png")
+
+        done = flow(dev, pin, args, out, lambda: settle(dev, args, nap), read)
+        if not isinstance(done, tuple):
+            return done
+        _, before_png, picked = done
+        print("Unknown screen. The script continues without screen reading.")
+    if not ocr or args.dry_run:
+        before_png = settle(dev, args, nap)
+    return legacy(dev, pin, args, out, before_png, picked, nap)
+
+
+def legacy(dev, pin, args, out, before_png, picked, nap):
+    """The path without screen reading: optional profile index, then a human gate."""
     before_name = "before"
-    if args.profile_index:
-        label = f" ({args.profile_name})" if args.profile_name else ""
-        print(f"Profile step: profile {args.profile_index}{label}.")
+    if args.profile_index and not picked:
+        print(f"Profile step: profile {args.profile_index}.")
         dev.capture(out, "picker", before_png)
         for keycode in profile_plan(args.profile_index):
             dev.key(keycode, secret=False)
@@ -340,9 +596,7 @@ def main(argv=None):
     else:
         ok_to_send = pin_gate(sys.stdin.isatty(), args.yes, lambda: ask(out / f"{before_name}.png", args.show))
         if not ok_to_send:
-            print("PIN not sent. Check before.png by hand.")
-            print("REVIEW")
-            return 3
+            return result("REVIEW", 3, f"PIN not sent. Check {before_name}.png by hand.")
     enter_pin(dev, pin, args, before_xml)
     after_png = settle(dev, args, nap)
     dev.capture(out, "after", after_png)
@@ -352,9 +606,7 @@ def main(argv=None):
         return 0
     ok, reason = verdict(focus, before_png, after_png)
     print(f"Focus: {focus or 'unknown'}")
-    print(reason)
-    print("PASS" if ok else "FAIL")
-    return 0 if ok else 1
+    return result("PASS" if ok else "FAIL", 0 if ok else 1, reason)
 
 
 def settle(dev, args, nap):

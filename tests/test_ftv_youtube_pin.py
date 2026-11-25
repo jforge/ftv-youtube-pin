@@ -59,14 +59,18 @@ class ConfigTest(unittest.TestCase):
 
     def args(self, argv=()):
         import argparse
-        ns = argparse.Namespace(profile_index=None, profile_name=None, pin_file=None)
+        ns = argparse.Namespace(profile=None, profile_index=None, pin_file=None, device=None)
         for k, v in argv:
             setattr(ns, k, v)
         return ns
 
     def test_parse(self):
-        conf = self.conf("# c\nprofile_index = 2\nprofile_name=Kjell\n\npin_file=~/p\n")
-        self.assertEqual(conf, {"profile_index": "2", "profile_name": "Kjell", "pin_file": "~/p"})
+        conf = self.conf("# c\nprofile_index = 2\nprofile=Kjell\n\npin_file=~/p\ndevice=Cube\n")
+        self.assertEqual(conf, {"profile_index": "2", "profile": "Kjell", "pin_file": "~/p",
+                                "device": "Cube"})
+
+    def test_old_profile_name_key(self):
+        self.assertEqual(self.conf("profile_name=Kjell\n"), {"profile": "Kjell"})
 
     def test_missing_file(self):
         self.assertEqual(m.read_config(Path("/nonexistent/ftv/config")), {})
@@ -76,9 +80,9 @@ class ConfigTest(unittest.TestCase):
             self.conf("pin=1234\n")  # a PIN never belongs in the config
 
     def test_cli_wins(self):
-        conf = {"profile_index": "2", "profile_name": "Kjell", "pin_file": "/a"}
+        conf = {"profile_index": "2", "profile": "Kjell", "pin_file": "/a"}
         args = m.apply_config(self.args([("profile_index", "1")]), conf)
-        self.assertEqual((args.profile_index, args.profile_name, args.pin_file), (1, "Kjell", "/a"))
+        self.assertEqual((args.profile_index, args.profile, args.pin_file), (1, "Kjell", "/a"))
 
     def test_bad_index(self):
         for bad in ("0", "x"):
@@ -106,6 +110,16 @@ class CinderIpTest(unittest.TestCase):
         self.assertEqual(m.ip_from_cinder("c", FakeRun(0, "")), "")
         self.assertEqual(m.ip_from_cinder("c", FakeRun(0, "1.2.3.4 5.6.7.8")), "")
         self.assertEqual(m.ip_from_cinder("c", FakeRun(exc=FileNotFoundError())), "")
+
+    def test_name(self):
+        seen = []
+
+        def run(cmd, **kw):
+            seen.append(cmd)
+            return FakeRun(0, "10.0.0.7\n")(cmd)
+
+        self.assertEqual(m.ip_from_cinder("c", run, name="Cube"), "10.0.0.7")
+        self.assertEqual(seen, [["c", "ip", "--name", "Cube"]])
 
 
 class KeysTest(unittest.TestCase):
