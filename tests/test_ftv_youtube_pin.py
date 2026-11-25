@@ -214,5 +214,27 @@ class VerdictTest(unittest.TestCase):
         self.assertIn("com.amazon.tv.launcher", reason)
 
 
+
+
+class CaptureTest(unittest.TestCase):
+    def test_failed_dump_keeps_png_and_continues(self):
+        dev = m.Device("x:5555", dry_run=False)
+        calls = []
+
+        def fail(args, **kw):
+            calls.append(args)
+            raise RuntimeError("no file")
+
+        dev.run = fail
+        sleep, m.time.sleep = m.time.sleep, lambda s: None
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertEqual(dev.capture(Path(tmp), "pin", b"PNG"), "")
+                self.assertEqual((Path(tmp) / "pin.png").read_bytes(), b"PNG")
+        finally:
+            m.time.sleep = sleep
+        self.assertEqual(len(calls), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

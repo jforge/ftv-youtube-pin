@@ -180,11 +180,22 @@ class Device:
 
     def capture(self, folder, name, png):
         remote = f"/sdcard/{name}.xml"
-        self.run(["shell", "uiautomator", "dump", remote])
-        self.run(["pull", remote, str(folder / f"{name}.xml")])
+        if not self.dry_run:
+            (folder / f"{name}.png").write_bytes(png)
+        # The dump can fail while the screen still moves (live T8), and Cobalt dumps hold no keypad nodes: warn, do not stop.
+        for _ in range(3):
+            try:
+                self.run(["shell", "uiautomator", "dump", remote])
+                self.run(["pull", remote, str(folder / f"{name}.xml")])
+                break
+            except RuntimeError as error:
+                print(f"Warning: UI dump {name}.xml failed: {error}", file=sys.stderr, flush=True)
+                if not self.dry_run:
+                    time.sleep(1)
+        else:
+            return ""
         if self.dry_run:
             return ""
-        (folder / f"{name}.png").write_bytes(png)
         return (folder / f"{name}.xml").read_text(encoding="utf-8", errors="replace")
 
 
