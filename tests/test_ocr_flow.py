@@ -15,7 +15,23 @@ SCREENS = {
     "home": "home.txt",
     "welcome": "signed-out-welcome.txt",
     "sign_in": "signed-out-sign-in.txt",
+    "picker5": "picker-5-profiles.txt",
+    "loading": "loading.txt",
+    "search": "search.txt",
+    "typed": "search-typed.txt",
+    "results": "results.txt",
 }
+MEDIA = """Sessions Stack - have 2 sessions:
+    Other com.other.app/Other (userId=0)
+      package=com.other.app
+      state=PlaybackState {state=2, position=0, buffered position=0, speed=0.0}
+      metadata: size=0, description=null
+    YouTube com.amazon.firetv.youtube/YouTube (userId=0)
+      package=com.amazon.firetv.youtube
+      active=true
+      state=PlaybackState {state=3, position=1200, buffered position=0, speed=1.0}
+      metadata: size=7, description=Try Not To Laugh & Funniest Cats, Janinestoll, null
+"""
 SHOTS = Path.home() / "Documents" / "makers" / "create-ftv-youtube-pin"
 REAL = {"r3/p0.png": "picker", "r3/p1.png": "pin", "r3/p2.png": "home", "r2/s45.png": "signed_out"}
 PIN_KEYS = [f"KEYCODE_{d}" for d in PIN]
@@ -28,7 +44,9 @@ def lines(name):
 class ClassifyTest(unittest.TestCase):
     def test_real_screens(self):
         want = {"picker": "picker", "pin": "pin", "home": "home",
-                "welcome": "signed_out", "sign_in": "signed_out"}
+                "welcome": "signed_out", "sign_in": "signed_out", "picker5": "picker",
+                "loading": "unknown", "search": "search", "typed": "search",
+                "results": "results"}
         for name, state in want.items():
             self.assertEqual(m.classify(lines(name)), state, name)
 
@@ -50,6 +68,11 @@ class ProfilesTest(unittest.TestCase):
 
     def test_row_left_to_right(self):
         self.assertEqual(self.names, ["3dge Dase VIch...", "Kjell", "Tim"])
+
+    def test_five_profiles_cut_at_edge(self):
+        # The add-account label is cut to "Kon" at the right edge (live, second Cube).
+        self.assertEqual(m.picker_profiles(lines("picker5")),
+                         ["3dge Jase VIch...", "Tim", "Kjell", "Nina Ölmann", "Anna Beispiel"])
 
     def test_fuzzy_names(self):
         self.assertEqual(m.choose_profile(self.names, "Alchemist"), (1, None))
@@ -75,19 +98,26 @@ class ProfilesTest(unittest.TestCase):
 class FakeDevice:
     dry_run = False
 
-    def __init__(self):
-        self.keys = []
+    def __init__(self, frames=None):
+        self.keys, self.texts, self.frames = [], [], frames
 
     def key(self, keycode, secret=True):
         self.keys.append(keycode)
 
+    def screencap(self):
+        return next(self.frames).encode()
+
     def run(self, args, **kw):
+        if args[:3] == ["shell", "input", "text"]:
+            self.texts.append(args[3])
+        if args[-1] == "media_session":
+            return MEDIA
         return "mCurrentFocus=Window{1 u0 com.amazon.firetv.youtube/x}"
 
 
 def args(**kw):
     base = dict(list_profiles=False, profile=None, profile_index=None,
-                method="keys", enter=False)
+                method="keys", enter=False, search=None, play_first=False)
     base.update(kw)
     return argparse.Namespace(**base)
 
@@ -96,13 +126,17 @@ class FlowTest(unittest.TestCase):
     def run_flow(self, screens, **kw):
         """screens: fixture names in order; '' is a screen OCR cannot read."""
         frames = iter(screens)
-        dev = FakeDevice()
+        dev = FakeDevice(frames)
         text = io.StringIO()
+        self.naps = []
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(text):
             code = m.flow(dev, PIN, args(**kw), Path(tmp), lambda: next(frames).encode(),
-                          lambda png: lines(png.decode()) if png else [])
+                          lambda png: lines(png.decode()) if png else [], self.naps.append)
             files = sorted(p.name for p in Path(tmp).iterdir())
         self.assertNotIn(PIN, text.getvalue())
+        for bad in ("KEYCODE_ENTER", "KEYCODE_SEARCH"):
+            self.assertNotIn(bad, dev.keys)
+        self.texts = dev.texts
         return code, dev.keys, text.getvalue(), files
 
     def test_picker_pin_home(self):
@@ -150,13 +184,21 @@ class FlowTest(unittest.TestCase):
         self.assertIn("REVIEW", out)
 
     def test_unknown_goes_legacy(self):
-        code, keys, _, _ = self.run_flow([""])
+        code, keys, _, _ = self.run_flow([""] * 5)
         self.assertEqual((code[0], code[2], keys), ("legacy", False, []))
-        code, keys, _, _ = self.run_flow(["picker", ""])
+        self.assertEqual(self.naps, [m.RETRY_DELAY] * m.UNKNOWN_RETRIES)
+        code, keys, _, _ = self.run_flow(["picker"] + [""] * 5)
         self.assertEqual((code[0], code[2]), ("legacy", True))
 
+    def test_loading_skeleton_then_home(self):
+        # Live: picker -> the loading skeleton looked settled -> home a few seconds later.
+        code, keys, out, files = self.run_flow(["picker5", "loading", "loading", "home"])
+        self.assertEqual((code, keys), (0, m.profile_plan(1, 5)))
+        self.assertIn("No PIN was asked", out)
+        self.assertIn("02-home.png", files)
+
     def test_unknown_after_pin_uses_old_verdict(self):
-        code, keys, out, _ = self.run_flow(["pin", ""])
+        code, keys, out, _ = self.run_flow(["pin"] + [""] * 5)
         self.assertEqual((code, keys), (0, PIN_KEYS))
         self.assertIn("screen changed", out)
 
@@ -165,6 +207,32 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("Is the PIN right", out)
 
+    def test_search(self):
+        code, keys, out, files = self.run_flow(["home", "search", "typed", "results"],
+                                               search="cat")
+        self.assertEqual(code, 0)
+        self.assertEqual(keys, m.SEARCH_OPEN + m.SEARCH_SUBMIT)
+        self.assertEqual(self.texts, ["cat"])
+        self.assertIn("First result: Try Not To Laugh Funniest Cats Compilation of Maximum", out)
+        self.assertIn("04-results.png", files)
+
+    def test_search_and_play(self):
+        code, keys, out, _ = self.run_flow(["home", "search", "typed", "results"],
+                                           search="cat", play_first=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(keys[-1], "KEYCODE_DPAD_CENTER")
+        self.assertIn("Playing: Try Not To Laugh & Funniest Cats, Janinestoll", out)
+        self.assertEqual(self.naps, [m.PLAY_WAIT])
+
+    def test_search_bar_mismatch_is_not_submitted(self):
+        code, keys, out, _ = self.run_flow(["home", "search", "typed"], search="dog")
+        self.assertEqual((code, keys), (1, m.SEARCH_OPEN))
+        self.assertIn("'cat', not 'dog'", out)
+
+    def test_search_page_not_open(self):
+        code, keys, _, _ = self.run_flow(["home", "home"], search="cat")
+        self.assertEqual((code, keys), (1, m.SEARCH_OPEN))
+
     def test_list_profiles(self):
         code, keys, out, _ = self.run_flow(["picker"], list_profiles=True)
         self.assertEqual((code, keys), (0, []))
@@ -172,6 +240,55 @@ class FlowTest(unittest.TestCase):
         self.assertIn("Profile 3: Tim", out)
         code, keys, _, _ = self.run_flow(["home"], list_profiles=True)
         self.assertEqual((code, keys), (3, []))
+
+
+class SearchPartsTest(unittest.TestCase):
+    def test_query(self):
+        self.assertEqual(m.validate_query("  cat   videos "), "cat videos")
+        self.assertEqual(m.validate_query("lo-fi 24"), "lo-fi 24")
+        for bad in ("", "-x", "cat;rm", "Übung", "a'b", "x" * 61, None):
+            with self.assertRaises(ValueError):
+                m.validate_query(bad)
+
+    def test_key_plans(self):
+        D, R, C, U = (f"KEYCODE_DPAD_{k}" for k in ("DOWN", "RIGHT", "CENTER", "UP"))
+        self.assertEqual(m.SEARCH_OPEN, [U, C])
+        self.assertEqual(m.SEARCH_SUBMIT, [D] * 4 + [R] * 2 + [C])
+
+    def test_bar_and_title(self):
+        self.assertEqual(m.search_bar_text(lines("typed")), "cat")
+        self.assertEqual(m.search_bar_text(lines("search")), "Suche")
+        self.assertEqual(m.first_result_title(lines("results")),
+                         "Try Not To Laugh Funniest Cats Compilation of Maximum")
+
+    def test_media_session(self):
+        self.assertEqual(m.media_session(MEDIA),
+                         (3, "Try Not To Laugh & Funniest Cats, Janinestoll"))
+        self.assertEqual(m.media_session(""), (None, ""))
+
+
+class DryRunTest(unittest.TestCase):
+    def test_search_and_play(self):
+        text = io.StringIO()
+        env = {"FTV_PIN": PIN}
+        old = {k: m.os.environ.get(k) for k in env}
+        m.os.environ.update(env)
+        read_config, m.read_config = m.read_config, dict  # ignore the user's own config file
+        try:
+            with contextlib.redirect_stdout(text):
+                code = m.main(["--dry-run", "--ip", "1.2.3.4", "--search", "cat videos",
+                               "--play-first", "--out", "/tmp/ftv-dry"])
+        finally:
+            m.read_config = read_config
+            for k, v in old.items():
+                m.os.environ.pop(k) if v is None else m.os.environ.__setitem__(k, v)
+        out = text.getvalue()
+        self.assertEqual(code, 0)
+        self.assertNotIn(PIN, out)
+        self.assertIn("shell input text cat%svideos", out)
+        self.assertIn("dumpsys media_session", out)
+        self.assertNotIn("KEYCODE_ENTER", out)
+        self.assertNotIn("KEYCODE_SEARCH", out)
 
 
 @unittest.skipUnless(shutil.which("swiftc") or shutil.which("swift"), "no swift on this machine")

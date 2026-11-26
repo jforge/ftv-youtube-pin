@@ -1,6 +1,6 @@
 # ftv-youtube-pin
 
-Start YouTube on an Amazon Fire TV, pick a profile and enter the parent PIN, all from the Mac.
+Start YouTube on an Amazon Fire TV, pick a profile, enter the parent PIN, and optionally search and play a video, all from the Mac.
 
 ## Quick start
 
@@ -33,8 +33,11 @@ Screen reading needs macOS with Swift (`xcode-select --install`). Without Swift 
 3. It stops YouTube and starts it again. A hung YouTube shows a gray screen until it is stopped.
 4. It waits until the screen is settled: two screenshots in a row are the same.
 5. It reads the text on the screenshot (OCR) and decides which screen it is.
+   When it cannot tell, it looks again every 3 seconds, 4 times at most.
+   YouTube shows a gray loading screen first, and this screen can look settled.
 6. It acts on that screen, waits again, and reads the next screen.
    It does this 4 times at most.
+7. With `--search`, it searches on the home screen (see "Search and play").
 
 What the script does on each screen:
 
@@ -42,20 +45,26 @@ What the script does on each screen:
 |---|---|---|
 | Profile picker | "Als Gast ansehen", "Konto hinzufügen", "Watch as guest", "Add account", "Who's watching" | Selects the profile. Then it reads the next screen. |
 | PIN screen | "Elterncode eingeben", "parent code", "Enter your PIN" | Checks the profile name, then sends the PIN. |
-| Home screen | "Suche" or "Search", together with "Empfohlen", "Home" or "Recommended" | PASS. |
+| Home screen | "Suche" or "Search", together with "Empfohlen", "Home" or "Recommended" | PASS. With `--search`: starts the search. |
+| Search page | "LEERZEICHEN", "LÖSCHEN", "SPACE" or "CLEAR" (the keyboard) | Only used with `--search`. |
+| Search results | "Suchergebnisse für ..." or "Search results for ..." | Only used with `--search`. |
 | Signed out | "Erste Schritte", "Get started", "Mit dem Smartphone anmelden", "Sign in" | REVIEW. Nothing is sent. |
-| Unknown | none of the above | The script continues without screen reading (see below). |
+| Unknown | none of the above | Looks again 4 times. Then the script continues without screen reading (see below). |
 
 The usual paths:
 
 - Picker, then PIN screen, then home screen: PASS.
 - PIN screen first (no picker), then home screen: PASS.
 - Home screen first: PASS, with the note "No PIN was asked".
+- Picker, then home screen (a profile without PIN): PASS, with the note "No PIN was asked".
+- With `--search`: home screen, search page, search results: PASS.
+- With `--search --play-first`: also the first video must play: PASS.
 - Signed out: REVIEW (exit 3).
 - The PIN screen comes back after the PIN: FAIL. The PIN is probably wrong.
 
-Unknown screen:
+Unknown screen (after the 4 extra looks):
 
+- With `--search`, the result is FAIL.
 - Before the PIN, the script asks you: "Is the PIN keypad on screen? [y/N]".
   `--yes` answers yes for you.
   With no terminal and no `--yes`, the PIN is not sent and the result is REVIEW.
@@ -110,6 +119,44 @@ The check on the PIN screen:
 - With `--profile NAME`, this name must match NAME before any digit is sent.
 - When it does not match, the script presses BACK, sends no PIN and stops with FAIL.
 
+## Search and play
+
+```
+./ftv-youtube-pin --search "cat videos"
+./ftv-youtube-pin --search "cat videos" --play-first
+```
+
+- `--search TEXT` runs after the home screen. It needs screen reading (OCR).
+- The text may have letters A-Z, digits, spaces and `-`. It has 1 to 60 characters.
+  `adb` cannot type other characters, such as `ä` or `ß`. The script then stops with exit 2.
+
+The steps:
+
+1. UP moves the focus from the first video to the "Suche" bar. CENTER opens the search page.
+2. OCR checks that the search page with the keyboard is on screen.
+3. `adb shell input text` types the text. A space is sent as `%s`.
+4. OCR checks that the search bar shows exactly this text (case does not matter).
+   If not, the script stops with FAIL and does not search.
+5. The keyboard focus is on "A". DOWN 4 times and RIGHT 2 times move it to "SUCHEN". CENTER starts the search.
+6. OCR checks for "Suchergebnisse für <text>". The script prints the title of the first result.
+
+`--play-first`:
+
+1. CENTER starts the first result.
+2. The script waits 8 seconds.
+3. It asks Android which media is playing (`dumpsys media_session`).
+   The YouTube session must have the state "playing" (state 3).
+4. It prints the title of the video.
+
+The script does not use the screen for this check.
+Video pictures are black in a screenshot, because they are protected.
+
+What the script never sends, and why:
+
+- `KEYCODE_ENTER`: it presses the focused key "A". "cat" became "cata", and YouTube searched "cataleya".
+- `KEYCODE_SEARCH`: it opens a white voice search screen. Only BACK closes it.
+- A link such as `youtube.com/results?...`: YouTube on Fire TV ignores it.
+
 ## Several Fire TVs
 
 - `--device NAME` uses the Fire TV with this name in cinder (`cinder ip --name NAME`).
@@ -124,6 +171,8 @@ The check on the PIN screen:
 | `--profile NAME` | Select the profile with this name. `--profile-name` is the old name of this option. | first profile |
 | `--profile-index N` | Select profile N (1 = leftmost). Wins over `--profile`. | none |
 | `--list-profiles` | Print the profiles on the picker and stop. | off |
+| `--search TEXT` | After the home screen, search YouTube for TEXT. | none |
+| `--play-first` | With `--search`: play the first result and check that it plays. | off |
 | `--device NAME` | Fire TV name in cinder. | none |
 | `--ip IP` | Fire TV address. | `cinder ip`, then the cinder saved device |
 | `--pin-file FILE` | File with the PIN. | see "PIN safety" |
@@ -191,9 +240,9 @@ An unknown key (for example `pin`) is an error.
 
 | Code | Result | Meaning |
 |---|---|---|
-| 0 | PASS | The home screen is on screen. Also used by `--list-profiles` when it found the picker. |
-| 1 | FAIL | Wrong profile, no match, PIN screen again after the PIN, or no home screen after 4 steps. |
-| 2 | error | Bad PIN, bad option, bad config file, or `--profile NAME` without screen reading. |
+| 0 | PASS | The home screen is on screen. With `--search`: the results are on screen. With `--play-first`: the video plays. Also used by `--list-profiles` when it found the picker. |
+| 1 | FAIL | Wrong profile, no match, PIN screen again after the PIN, no home screen after 4 steps, or a search or play check failed. |
+| 2 | error | Bad PIN, bad option, bad search text, bad config file, or `--profile NAME` or `--search` without screen reading. |
 | 3 | REVIEW | Signed out, no picker for `--list-profiles`, or the PIN was not sent after the question. |
 
 ## Known states
@@ -201,7 +250,10 @@ An unknown key (for example `pin`) is an error.
 - **Gray screen that does not change.** YouTube can hang at start. The screen stays plain gray. Stopping the app first fixes this. The script always does this.
 - **Signed-out YouTube.** YouTube shows a welcome page ("Erste Schritte") and then a sign-in screen. There is no PIN screen. The result is REVIEW. Sign in on the TV first.
 - **No profile picker.** Some accounts go straight to the PIN screen. The script then sends the PIN at once.
-- **No PIN screen.** A profile without a parent PIN goes straight to the home screen. The result is PASS with the note "No PIN was asked".
+- **No PIN screen.** A profile without a parent PIN goes straight to the home screen. The result is PASS with the note "No PIN was asked". On one of the Cubes, this is the normal case.
+- **Loading screen after the picker.** YouTube first shows a gray skeleton of the home screen. OCR finds no text there. The script looks again every 3 seconds, 4 times at most.
+- **Many profiles.** With 5 profiles, the "Konto hinzufügen" tile is cut at the right edge (OCR reads "Kon"). The script finds the names by their row, so this does not matter. It presses LEFT at least 10 times to reach the first profile.
+- **A video continues where it stopped.** YouTube remembers the position in the account history. `--play-first` can start a video in the middle.
 
 ## Troubleshooting
 

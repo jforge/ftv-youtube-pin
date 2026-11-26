@@ -74,9 +74,9 @@ def apply_config(args, conf):
     return args
 
 
-def profile_plan(index):
-    """Focus the first profile (6 x LEFT is more than the picker has), then move right."""
-    return (["KEYCODE_DPAD_LEFT"] * 6 + ["KEYCODE_DPAD_RIGHT"] * (index - 1)
+def profile_plan(index, count=0):
+    """Focus the first profile (more LEFT presses than the picker has tiles), then move right."""
+    return (["KEYCODE_DPAD_LEFT"] * max(10, count + 2) + ["KEYCODE_DPAD_RIGHT"] * (index - 1)
             + ["KEYCODE_DPAD_CENTER"])
 
 
@@ -244,6 +244,9 @@ def verdict(focus, before_png, after_png):
 OCR_SRC = Path(__file__).resolve().parent / "ocr" / "ocr.swift"
 OCR_CACHE = Path.home() / ".cache" / "ftv-youtube-pin"
 MAX_STEPS = 4
+UNKNOWN_RETRIES = 4  # YouTube shows a loading skeleton first; it can look settled
+RETRY_DELAY = 3.0
+PLAY_WAIT = 8.0
 MATCH_MIN = 0.6   # lowest fuzzy score that counts as a match
 MATCH_GAP = 0.1   # the best match must beat the second best by this much
 
@@ -252,6 +255,8 @@ MARKERS = {
     "pin": {"part": ("elterncode", "parent code", "enter your pin")},
     "signed_out": {"part": ("erste schritte", "get started", "mit dem smartphone anmelden",
                             "sign in with your phone"), "line": ("sign in", "anmelden")},
+    "results": {"part": ("suchergebnisse für", "search results for")},
+    "search": {"line": ("leerzeichen", "löschen", "space", "clear")},
     "picker": {"part": ("als gast ansehen", "watch as guest", "wer schaut", "who's watching",
                         "who is watching"), "line": ("konto hinzufügen", "add account")},
 }
@@ -312,24 +317,34 @@ def has_marker(lines, kind):
 
 
 def classify(lines):
-    """picker | pin | home | signed_out | unknown.
-    The sign-in screen also shows 'Als Gast ansehen', so signed_out is checked before picker."""
-    for kind in ("pin", "signed_out", "picker"):
+    """picker | pin | home | signed_out | search | results | unknown.
+    The sign-in screen also shows 'Als Gast ansehen', so signed_out is checked before picker.
+    The search page also shows 'Suche', so search is checked before home."""
+    for kind in ("pin", "signed_out", "results", "search", "picker"):
         if has_marker(lines, kind):
             return kind
     texts = {ln[4].lower() for ln in lines}
     return "home" if texts & HOME_SEARCH and texts & HOME_TABS else "unknown"
 
 
+def is_add_account(text):
+    """'Konto hinzufügen' / 'Add account', also when cut at the screen edge ('Kon')."""
+    t = text.lower()
+    return len(t) >= 3 and any(a.startswith(t) for a in MARKERS["picker"]["line"])
+
+
 def picker_profiles(lines):
-    """Profile names, left to right: the labels on the same row as 'Add account'."""
-    anchor = next((ln for ln in lines if ln[4].lower() in MARKERS["picker"]["line"]), None)
-    if not anchor:
+    """Profile names, left to right: the labels in the name row under the avatars.
+    The row is the y band that holds the most labels; 'Add account' is not a profile."""
+    # shortcut: the name row is searched in y 0.55..0.75 (the Fire TV layout); widen if it moves.
+    labels = [ln for ln in lines if 0.55 <= ln[1] <= 0.75 and not ln[4].startswith("@")
+              and ln[4].lower() != "youtube premium"]
+    if not labels:
         return []
-    top, bottom = anchor[1], anchor[1] + anchor[3]
-    row = [ln for ln in lines
-           if ln is not anchor and top <= ln[1] + ln[3] / 2 <= bottom
-           and not ln[4].startswith("@") and ln[4].lower() != "youtube premium"]
+    mid = lambda ln: ln[1] + ln[3] / 2
+    centre = max((mid(a) for a in labels),
+                 key=lambda c: sum(abs(mid(b) - c) <= 0.015 for b in labels))
+    row = [ln for ln in labels if abs(mid(ln) - centre) <= 0.015 and not is_add_account(ln[4])]
     return [ln[4] for ln in sorted(row)]
 
 
@@ -379,6 +394,97 @@ def pin_screen_name(lines):
     return max(above, key=lambda ln: ln[1])[4] if above else ""
 
 
+# --- Search and play ------------------------------------------------------
+# Never KEYCODE_ENTER (it types the focused key 'A': "cat" became "cata"), never
+# KEYCODE_SEARCH (it opens a voice overlay), never a deep link (YouTube ignores it).
+SEARCH_OPEN = ["KEYCODE_DPAD_UP", "KEYCODE_DPAD_CENTER"]  # from the first video to the Suche bar
+SEARCH_SUBMIT = ["KEYCODE_DPAD_DOWN"] * 4 + ["KEYCODE_DPAD_RIGHT"] * 2 + ["KEYCODE_DPAD_CENTER"]
+DURATION = re.compile(r"^\S?\s?\d+(:\d\d)+$")
+
+
+def validate_query(text):
+    """`adb shell input text` types plain ASCII only; '%s' stands for a space."""
+    query = " ".join((text or "").split())
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 -]{0,59}", query):
+        raise ValueError("--search allows letters A-Z, digits, spaces and '-' (1 to 60 characters).")
+    return query
+
+
+def search_bar_text(lines):
+    """The text in the search bar: the top line at the left."""
+    bar = [ln for ln in lines if ln[0] < 0.2 and ln[1] < 0.12]
+    return min(bar, key=lambda ln: ln[1])[4] if bar else ""
+
+
+def first_result_title(lines):
+    """OCR title of the first result: the text rows under the results header, left column."""
+    header = next((ln for ln in lines if has_marker([ln], "results")), None)
+    if not header:
+        return ""
+    below = [ln for ln in lines if ln[1] > header[1] + header[3] and ln[0] < header[0] + 0.25
+             and not DURATION.match(ln[4])]
+    if not below:
+        return ""
+    first = min(ln[1] for ln in below)
+    rows = sorted((round(ln[1], 2), ln[0], ln[4]) for ln in below if ln[1] < first + 0.05)
+    return " ".join(text for _, _, text in rows)
+
+
+def media_session(text, package=PACKAGE):
+    """(state, description) of the package's media session from `dumpsys media_session`.
+    state 3 = playing. description is 'title, subtitle, ...' as Android prints it."""
+    block = ""
+    for part in re.split(r"\n(?=\s*\S+ \S+/\S+ \(userId=)", text):
+        if f"package={package}" in part:
+            block = part
+            break
+    state = re.search(r"state=PlaybackState \{state=(\d+)", block)
+    desc = re.search(r"description=(.*)", block)
+    description = re.sub(r"(, null)+$", "", desc.group(1).strip()) if desc else ""
+    return (int(state.group(1)) if state else None), description
+
+
+def search_and_play(dev, args, out, settle_fn, read, n, nap):
+    """From the home screen: open search, type the query, submit, check, maybe play."""
+    query = args.search
+
+    def step(want):
+        nonlocal n
+        n += 1
+        png = settle_fn()
+        lines = read(png)
+        state = classify(lines)
+        save_stage(out, n, state, png, lines)
+        print(f"Step {n}: the screen is '{state}' ({n:02d}-{state}.png).")
+        return lines if state == want else None
+
+    for keycode in SEARCH_OPEN:
+        dev.key(keycode, secret=False)
+    if step("search") is None:
+        return result("FAIL", 1, "The search page did not open.")
+    dev.run(["shell", "input", "text", query.replace(" ", "%s")])
+    lines = step("search")
+    typed = search_bar_text(lines or [])
+    if typed.casefold() != query.casefold():
+        return result("FAIL", 1, f"The search bar shows '{typed}', not '{query}'. Not submitted.")
+    for keycode in SEARCH_SUBMIT:
+        dev.key(keycode, secret=False)
+    lines = step("results")
+    if lines is None or not any(query.casefold() in ln[4].casefold() for ln in lines
+                                if has_marker([ln], "results")):
+        return result("FAIL", 1, f"No search results for '{query}' on screen.")
+    print(f"Search results for '{query}'. First result: {first_result_title(lines) or 'not read'}")
+    if not args.play_first:
+        return result("PASS", 0, "The search results are on screen.")
+    dev.key("KEYCODE_DPAD_CENTER", secret=False)
+    nap(PLAY_WAIT)  # video frames are black in screencap (protected), so ask the media session
+    state, description = media_session(dev.run(["shell", "dumpsys", "media_session"]))
+    if state != 3:
+        return result("FAIL", 1, f"No video is playing (media session state {state}).")
+    print(f"Playing: {description or 'title not known'}")
+    return result("PASS", 0, "The search results were on screen and the first video plays.")
+
+
 def save_stage(out, n, state, png, lines):
     (out / f"{n:02d}-{state}.png").write_bytes(png)
     (out / f"{n:02d}-{state}.ocr.txt").write_text(
@@ -393,7 +499,7 @@ def result(word, code, reason=""):
     return code
 
 
-def flow(dev, pin, args, out, settle_fn, read):
+def flow(dev, pin, args, out, settle_fn, read, nap=time.sleep):
     """Walk the screens by OCR. Returns an exit code, or ("legacy", png, picked)
     when a screen is unknown before the PIN; then the question-based path takes over."""
     png = settle_fn()
@@ -402,6 +508,14 @@ def flow(dev, pin, args, out, settle_fn, read):
     for n in range(1, MAX_STEPS + 1):
         lines = read(png)
         state = classify(lines)
+        for attempt in range(1, UNKNOWN_RETRIES + 1):
+            if state != "unknown":
+                break
+            print(f"Step {n}: unknown screen, look again in {RETRY_DELAY:g} s ({attempt}/{UNKNOWN_RETRIES}).")
+            nap(RETRY_DELAY)
+            png = dev.screencap()
+            lines = read(png)
+            state = classify(lines)
         save_stage(out, n, state, png, lines)
         print(f"Step {n}: the screen is '{state}' ({n:02d}-{state}.png).")
         if args.list_profiles and state != "picker":
@@ -420,7 +534,7 @@ def flow(dev, pin, args, out, settle_fn, read):
                 if not index:
                     return result("FAIL", 1, reason + " No key was sent.")
             print(f"Select profile {index}.")
-            for keycode in profile_plan(index):
+            for keycode in profile_plan(index, len(names)):
                 dev.key(keycode, secret=False)
             picked = True
         elif state == "pin":
@@ -436,9 +550,14 @@ def flow(dev, pin, args, out, settle_fn, read):
             pin_sent, pin_png = True, png
         elif state == "home":
             note = "" if pin_sent else " No PIN was asked."
-            return result("PASS", 0, "The YouTube home screen is on screen." + note)
+            if not args.search:
+                return result("PASS", 0, "The YouTube home screen is on screen." + note)
+            print("The YouTube home screen is on screen." + note)
+            return search_and_play(dev, args, out, settle_fn, read, n, nap)
         elif state == "signed_out":
             return result("REVIEW", 3, "YouTube is signed out. Sign in on the TV first.")
+        elif args.search:
+            return result("FAIL", 1, "Unknown screen. --search needs the home screen.")
         elif pin_sent:
             focus = focus_from_dumpsys(dev.run(["shell", "dumpsys", "window"]))
             ok, reason = verdict(focus, pin_png, png)
@@ -506,7 +625,8 @@ def enter_pin(dev, pin, args, before_xml):
 
 
 def main(argv=None):
-    sys.stdout.reconfigure(line_buffering=True)  # show progress live, in step with stderr
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)  # show progress live, in step with stderr
     p = argparse.ArgumentParser(prog="ftv-youtube-pin", description=__doc__)
     p.add_argument("--ip", help="Fire TV address. Default: cinder ip, else the cinder saved device.")
     p.add_argument("--device", help="Fire TV name in cinder (cinder ip --name NAME).")
@@ -523,6 +643,9 @@ def main(argv=None):
     p.add_argument("--profile-index", help="Pick this profile (1 = leftmost). Wins over --profile.")
     p.add_argument("--list-profiles", action="store_true",
                    help="Start YouTube, print the profiles on the picker, send no key.")
+    p.add_argument("--search", help="After the home screen: search YouTube for this text.")
+    p.add_argument("--play-first", action="store_true",
+                   help="With --search: play the first result and check that it plays.")
     p.add_argument("--no-ocr", action="store_true", help="Do not read the screen; ask instead.")
     p.add_argument("--method", choices=("keys", "taps", "dpad"), default="keys")
     p.add_argument("--enter", action="store_true", help="Send ENTER after the PIN.")
@@ -536,7 +659,13 @@ def main(argv=None):
         pin = "" if args.list_profiles else read_pin(args.pin_file, os.environ)
         if args.method == "dpad" and pin:
             dpad_plan(pin, args.layout, args.start)  # fail on a bad layout before the device
+        if args.search is not None:
+            args.search = validate_query(args.search)
+        if args.play_first and not args.search:
+            raise ValueError("--play-first needs --search.")
         ocr = None if args.no_ocr or args.method == "taps" else ocr_command()
+        if not ocr and args.search:
+            raise ValueError("--search needs screen reading (OCR). It is off or not available.")
         if not ocr and (args.list_profiles or (args.profile and not args.profile_index)):
             raise ValueError("Screen reading (OCR) is off or not available, so --list-profiles and "
                              "--profile NAME do not work. Use --profile-index N. "
@@ -562,9 +691,27 @@ def main(argv=None):
     picked = False
     if ocr and args.dry_run:
         print("DRY-RUN OCR: read each settled screen. picker -> select profile, pin -> send PIN, "
-              "home -> PASS, signed out -> REVIEW, unknown -> ask as below.")
+              "home -> PASS (or --search), signed out -> REVIEW, "
+              "unknown -> look again 4 times, then ask.")
         if args.list_profiles:
             return 0
+        print("DRY-RUN on the picker (default profile 1; the real count of LEFT keys follows the picker):")
+        for keycode in profile_plan(args.profile_index or 1):
+            dev.key(keycode, secret=False)
+        print("DRY-RUN on the PIN screen:")
+        enter_pin(dev, pin, args, "")
+        if args.search:
+            print("DRY-RUN on the home screen:")
+            for keycode in SEARCH_OPEN:
+                dev.key(keycode, secret=False)
+            dev.run(["shell", "input", "text", args.search.replace(" ", "%s")])
+            for keycode in SEARCH_SUBMIT:
+                dev.key(keycode, secret=False)
+            if args.play_first:
+                dev.key("KEYCODE_DPAD_CENTER", secret=False)
+                dev.run(["shell", "dumpsys", "media_session"])
+        print("DRY-RUN done. No device was used.")
+        return 0
     elif ocr:
         def read(png):
             tmp = out / ".ocr-input.png"  # the step screenshot is saved by flow(); no second copy
@@ -574,12 +721,12 @@ def main(argv=None):
             finally:
                 tmp.unlink(missing_ok=True)
 
-        done = flow(dev, pin, args, out, lambda: settle(dev, args, nap), read)
+        done = flow(dev, pin, args, out, lambda: settle(dev, args, nap), read, nap)
         if not isinstance(done, tuple):
             return done
         _, before_png, picked = done
         print("Unknown screen. The script continues without screen reading.")
-    if not ocr or args.dry_run:
+    if not ocr:
         before_png = settle(dev, args, nap)
     return legacy(dev, pin, args, out, before_png, picked, nap)
 

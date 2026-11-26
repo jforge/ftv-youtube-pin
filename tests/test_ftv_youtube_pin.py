@@ -41,12 +41,15 @@ class PinTest(unittest.TestCase):
 
 class ProfileTest(unittest.TestCase):
     def test_first_profile(self):
-        self.assertEqual(m.profile_plan(1), ["KEYCODE_DPAD_LEFT"] * 6 + ["KEYCODE_DPAD_CENTER"])
+        self.assertEqual(m.profile_plan(1), ["KEYCODE_DPAD_LEFT"] * 10 + ["KEYCODE_DPAD_CENTER"])
+
+    def test_many_profiles(self):
+        self.assertEqual(m.profile_plan(5, 12).count("KEYCODE_DPAD_LEFT"), 14)
 
     def test_third_profile(self):
         self.assertEqual(
             m.profile_plan(3),
-            ["KEYCODE_DPAD_LEFT"] * 6 + ["KEYCODE_DPAD_RIGHT"] * 2 + ["KEYCODE_DPAD_CENTER"],
+            ["KEYCODE_DPAD_LEFT"] * 10 + ["KEYCODE_DPAD_RIGHT"] * 2 + ["KEYCODE_DPAD_CENTER"],
         )
 
 
