@@ -137,15 +137,23 @@ The steps:
 3. `adb shell input text` types the text. A space is sent as `%s`.
 4. OCR checks that the search bar shows exactly this text (case does not matter).
    If not, the script stops with FAIL and does not search.
-5. The keyboard focus is on "A". DOWN 4 times and RIGHT 2 times move it to "SUCHEN". CENTER starts the search.
-6. OCR checks for "Suchergebnisse für <text>". The script prints the title of the first result.
+5. The script finds the focused key on the screen. YouTube remembers the focus from the last visit, so it can be on any key or on a suggestion.
+   - A focused key has a white background. The script reads the colour behind each key.
+   - Focus on a suggestion: RIGHT moves it into the keyboard.
+   - Focus on a letter: DOWN moves it to the button row.
+   - Focus on a button: RIGHT moves it to "SUCHEN".
+   - The script checks the focus again after each move. It presses CENTER only when "SUCHEN" has the focus.
+   - If it cannot see the focus, it stops with FAIL and presses nothing.
+6. OCR looks for "Suchergebnisse für <text>" once per second, 10 times at most. The script prints the title of the first result.
+   It does not wait longer: after about 6 seconds, YouTube starts the focused result by itself.
 
 `--play-first`:
 
 1. CENTER starts the first result.
 2. The script waits 8 seconds.
 3. It asks Android which media is playing (`dumpsys media_session`).
-   The YouTube session must have the state "playing" (state 3).
+   The YouTube session must have the state "playing" (state 3) and a title.
+   Something that plays without a title is not the chosen video (see "Known states").
 4. It prints the title of the video.
 
 The script does not use the screen for this check.
@@ -153,7 +161,8 @@ Video pictures are black in a screenshot, because they are protected.
 
 What the script never sends, and why:
 
-- `KEYCODE_ENTER`: it presses the focused key "A". "cat" became "cata", and YouTube searched "cataleya".
+- `KEYCODE_ENTER`: it presses the focused key. "cat" became "cata", and YouTube searched "cataleya".
+- A fixed key path such as "DOWN 4 times, RIGHT 2 times": it assumes the focus starts on "A". Once it typed a "b", and YouTube searched "catboy".
 - `KEYCODE_SEARCH`: it opens a white voice search screen. Only BACK closes it.
 - A link such as `youtube.com/results?...`: YouTube on Fire TV ignores it.
 
@@ -253,6 +262,7 @@ An unknown key (for example `pin`) is an error.
 - **No PIN screen.** A profile without a parent PIN goes straight to the home screen. The result is PASS with the note "No PIN was asked". On one of the Cubes, this is the normal case.
 - **Loading screen after the picker.** YouTube first shows a gray skeleton of the home screen. OCR finds no text there. The script looks again every 3 seconds, 4 times at most.
 - **Many profiles.** With 5 profiles, the "Konto hinzufügen" tile is cut at the right edge (OCR reads "Kon"). The script finds the names by their row, so this does not matter. It presses LEFT at least 10 times to reach the first profile.
+- **White screen at start.** YouTube can remember the profile and start straight into a player layer. A screenshot of it is plain white, and the media session plays something without a title. The script then presses BACK once and gets the home screen. It never presses BACK on the gray start-up hang, because that has no playing session.
 - **A video continues where it stopped.** YouTube remembers the position in the account history. `--play-first` can start a video in the middle.
 
 ## Troubleshooting

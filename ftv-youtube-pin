@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+import zlib
 from datetime import datetime
 from pathlib import Path
 
@@ -398,8 +399,128 @@ def pin_screen_name(lines):
 # Never KEYCODE_ENTER (it types the focused key 'A': "cat" became "cata"), never
 # KEYCODE_SEARCH (it opens a voice overlay), never a deep link (YouTube ignores it).
 SEARCH_OPEN = ["KEYCODE_DPAD_UP", "KEYCODE_DPAD_CENTER"]  # from the first video to the Suche bar
-SEARCH_SUBMIT = ["KEYCODE_DPAD_DOWN"] * 4 + ["KEYCODE_DPAD_RIGHT"] * 2 + ["KEYCODE_DPAD_CENTER"]
 DURATION = re.compile(r"^\S?\s?\d+(:\d\d)+$")
+# The on-screen keyboard. YouTube remembers the focused key between visits (live 2026-11-26:
+# a fixed "4x DOWN, 2x RIGHT from A" typed a 'b' and searched "catboy"), so find the focus first.
+KEY_ROWS = ["ABCDEFG", "HIJKLMN", "OPQRSTU", "VWXYZ-'"]
+KEY_BUTTONS = [("leerzeichen", "space"), ("löschen", "clear"), ("suchen", "search")]
+SUBMIT = 2  # index of SUCHEN / SEARCH in KEY_BUTTONS
+BRIGHT = 170  # grey value: a focused key is white (~241), others are dark (~39)
+
+
+def png_rows(data, last_row):
+    """Grey values (0-255) per pixel of a screencap PNG, rows 0..last_row.
+    Only 8-bit RGB/RGBA without interlace, which is what `screencap -p` writes."""
+    pos, idat = 8, b""
+    while pos < len(data):
+        size = int.from_bytes(data[pos:pos + 4], "big")
+        kind, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + size]
+        if kind == b"IHDR":
+            width, colour = int.from_bytes(body[0:4], "big"), body[9]
+        elif kind == b"IDAT":
+            idat += body
+        pos += 12 + size
+    bpp = 4 if colour == 6 else 3
+    raw, stride, prev, rows, i = zlib.decompress(idat), width * bpp, bytearray(width * bpp), [], 0
+    for _ in range(last_row + 1):
+        kind, line = raw[i], bytearray(raw[i + 1:i + 1 + stride])
+        i += 1 + stride
+        for x in range(stride):
+            a = line[x - bpp] if x >= bpp else 0
+            b = prev[x]
+            if kind == 1:
+                line[x] = (line[x] + a) & 255
+            elif kind == 2:
+                line[x] = (line[x] + b) & 255
+            elif kind == 3:
+                line[x] = (line[x] + (a + b) // 2) & 255
+            elif kind == 4:
+                c = prev[x - bpp] if x >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[x] = (line[x] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        rows.append([sum(line[k:k + 3]) // 3 for k in range(0, stride, bpp)])
+        prev = line
+    return width, rows
+
+
+def fit(points):
+    """Least-squares line through (index, position) pairs; needs two different indexes."""
+    n = len(points)
+    mi, mp = sum(i for i, _ in points) / n, sum(p for _, p in points) / n
+    var = sum((i - mi) ** 2 for i, _ in points)
+    slope = sum((i - mi) * (p - mp) for i, p in points) / var
+    return lambda i: mp + slope * (i - mi), slope
+
+
+def focused_key(png, lines):
+    """("letter", row, col), ("button", index) or ("suggestion", text) of the focus, or None.
+    A focused key has a white background. OCR does not read a focused letter (dark on white),
+    so the letter grid comes from the letters OCR does read."""
+    keys = [ln for ln in lines if 0.35 < ln[0] < 0.70 and 0.12 < ln[1] < 0.50]
+    letters = []
+    for ln in keys:  # OCR can join neighbours ("A B C", "VW X"): split them over the box width
+        chars = ln[4].replace(" ", "")
+        for r, row in enumerate(KEY_ROWS):
+            if chars and chars in row:
+                step = ln[2] / len(chars)
+                for k, ch in enumerate(chars):
+                    letters.append((r, row.index(ch), (ln[0] + k * step, ln[1], step, ln[3], ch)))
+                break
+    buttons = [(b, ln) for ln in keys for b, names in enumerate(KEY_BUTTONS)
+               if ln[4].casefold() in names]
+    if len({c for _, c, _ in letters}) < 2 or len({r for r, _, _ in letters}) < 2:
+        return None
+    try:
+        width, rows = png_rows(png, 600)  # the keyboard ends at ~0.5 of 1080 rows
+    except Exception:  # not a PNG we can read: no focus, so the caller sends no CENTER
+        return None
+    height = 1080 * width // 1920  # screencap is 16:9
+
+    def grey(x, y):
+        x, y = int(x), int(y)
+        return rows[y][x] if 0 <= y < len(rows) and 0 <= x < width else 0
+
+    col_x, dx = fit([(c, (ln[0] + ln[2] / 2) * width) for _, c, ln in letters])
+    row_y, dy = fit([(r, (ln[1] + ln[3] / 2) * height) for r, _, ln in letters])
+    for b, ln in buttons:  # top and bottom edge of the button, just outside the text
+        x, top, bottom = (ln[0] + ln[2] / 2) * width, ln[1] * height - 4, (ln[1] + ln[3]) * height + 4
+        if grey(x, top) > BRIGHT and grey(x, bottom) > BRIGHT:
+            return ("button", b)
+    for r, row in enumerate(KEY_ROWS):
+        for c in range(len(row)):
+            x, y = col_x(c), row_y(r)
+            bright = sum(grey(px, py) > BRIGHT for px, py in
+                         ((x - 0.35 * dx, y), (x + 0.35 * dx, y), (x, y - 0.35 * dy), (x, y + 0.35 * dy)))
+            if bright >= 3:
+                return ("letter", r, c)
+    for ln in lines:  # a suggestion on the left has a white bar behind its text when focused
+        if ln[0] < 0.33 and 0.12 < ln[1] < 0.80 and len(ln[4]) > 1 and grey(ln[0] * width - 10, (ln[1] + ln[3] / 2) * height) > BRIGHT:
+            return ("suggestion", ln[4])
+    return None
+
+
+def submit_search(dev, read, nap):
+    """Move the keyboard focus to SUCHEN / SEARCH and press it. Checks the focus before every
+    move and presses CENTER only on SUCHEN. Returns (ok, reason)."""
+    for _ in range(4):
+        png = dev.screencap()
+        focus = focused_key(png, read(png))
+        if focus is None:
+            return False, "The keyboard focus is not visible, so nothing was pressed."
+        if focus == ("button", SUBMIT):
+            dev.key("KEYCODE_DPAD_CENTER", secret=False)
+            return True, ""
+        if focus[0] == "suggestion":  # the list is left of the keyboard
+            moves = ["KEYCODE_DPAD_RIGHT"]
+        elif focus[0] == "letter":
+            moves = ["KEYCODE_DPAD_DOWN"] * (len(KEY_ROWS) - focus[1])
+        else:
+            moves = ["KEYCODE_DPAD_RIGHT"] * (SUBMIT - focus[1]) if focus[1] < SUBMIT else []
+        for keycode in moves:
+            dev.key(keycode, secret=False)
+        nap(0.6)
+    return False, "The focus did not reach SUCHEN, so nothing was pressed."
 
 
 def validate_query(text):
@@ -441,6 +562,8 @@ def media_session(text, package=PACKAGE):
     state = re.search(r"state=PlaybackState \{state=(\d+)", block)
     desc = re.search(r"description=(.*)", block)
     description = re.sub(r"(, null)+$", "", desc.group(1).strip()) if desc else ""
+    if description == "null":  # Android prints a missing title as "null, null, null"
+        description = ""
     return (int(state.group(1)) if state else None), description
 
 
@@ -467,11 +590,25 @@ def search_and_play(dev, args, out, settle_fn, read, n, nap):
     typed = search_bar_text(lines or [])
     if typed.casefold() != query.casefold():
         return result("FAIL", 1, f"The search bar shows '{typed}', not '{query}'. Not submitted.")
-    for keycode in SEARCH_SUBMIT:
-        dev.key(keycode, secret=False)
-    lines = step("results")
-    if lines is None or not any(query.casefold() in ln[4].casefold() for ln in lines
-                                if has_marker([ln], "results")):
+    ok, reason = submit_search(dev, read, nap)
+    if not ok:
+        return result("FAIL", 1, reason)
+    # Live 2026-11-26: the results show at ~3-6 s, then the focused first result starts by itself
+    # on a protected (white) layer. A settle wait is too late, so look once per second.
+    lines = None
+    for _ in range(RESULTS_POLLS):
+        nap(1.0)
+        png = dev.screencap()
+        found = read(png)
+        if classify(found) == "results" and any(
+                query.casefold() in ln[4].casefold() for ln in found if has_marker([ln], "results")):
+            lines = found
+            break
+    n += 1
+    state = "results" if lines else classify(found)
+    save_stage(out, n, state, png, lines or found)
+    print(f"Step {n}: the screen is '{state}' ({n:02d}-{state}.png).")
+    if lines is None:
         return result("FAIL", 1, f"No search results for '{query}' on screen.")
     print(f"Search results for '{query}'. First result: {first_result_title(lines) or 'not read'}")
     if not args.play_first:
@@ -481,7 +618,9 @@ def search_and_play(dev, args, out, settle_fn, read, n, nap):
     state, description = media_session(dev.run(["shell", "dumpsys", "media_session"]))
     if state != 3:
         return result("FAIL", 1, f"No video is playing (media session state {state}).")
-    print(f"Playing: {description or 'title not known'}")
+    if not description:  # the start-up player layer also plays, but without a title
+        return result("FAIL", 1, "Something plays, but without a title, so it is not the chosen video.")
+    print(f"Playing: {description}")
     return result("PASS", 0, "The search results were on screen and the first video plays.")
 
 
@@ -499,6 +638,20 @@ def result(word, code, reason=""):
     return code
 
 
+RESULTS_POLLS = 10  # one look per second after SUCHEN
+PLAIN_PNG_BYTES = 30000  # a 1920x1080 PNG of one plain colour is ~8-11 KB; real screens are >180 KB
+
+
+def plain_player_layer(dev, png, lines):
+    """Live 2026-11-26: YouTube can start into a protected player layer (screenshot plain white,
+    media session playing with no title). BACK shows the home screen. The grey startup hang has
+    no playing session, so it never gets BACK (BACK there would leave YouTube)."""
+    if lines or not png or len(png) >= PLAIN_PNG_BYTES:
+        return False
+    state, description = media_session(dev.run(["shell", "dumpsys", "media_session"]))
+    return state == 3 and not description
+
+
 def flow(dev, pin, args, out, settle_fn, read, nap=time.sleep):
     """Walk the screens by OCR. Returns an exit code, or ("legacy", png, picked)
     when a screen is unknown before the PIN; then the question-based path takes over."""
@@ -511,6 +664,10 @@ def flow(dev, pin, args, out, settle_fn, read, nap=time.sleep):
         for attempt in range(1, UNKNOWN_RETRIES + 1):
             if state != "unknown":
                 break
+            if attempt == 1 and plain_player_layer(dev, png, lines):
+                print(f"Step {n}: a plain screen while YouTube plays something without a title "
+                      "(a player layer that screenshots cannot show). Press BACK.")
+                dev.key("KEYCODE_BACK", secret=False)
             print(f"Step {n}: unknown screen, look again in {RETRY_DELAY:g} s ({attempt}/{UNKNOWN_RETRIES}).")
             nap(RETRY_DELAY)
             png = dev.screencap()
@@ -705,8 +862,8 @@ def main(argv=None):
             for keycode in SEARCH_OPEN:
                 dev.key(keycode, secret=False)
             dev.run(["shell", "input", "text", args.search.replace(" ", "%s")])
-            for keycode in SEARCH_SUBMIT:
-                dev.key(keycode, secret=False)
+            print("DRY-RUN find the keyboard focus on the screen, move it to SUCHEN, then:")
+            dev.key("KEYCODE_DPAD_CENTER", secret=False)
             if args.play_first:
                 dev.key("KEYCODE_DPAD_CENTER", secret=False)
                 dev.run(["shell", "dumpsys", "media_session"])

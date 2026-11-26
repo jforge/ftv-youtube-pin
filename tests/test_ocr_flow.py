@@ -1,6 +1,7 @@
 import argparse
 import contextlib
 import io
+import re
 import shutil
 import tempfile
 import unittest
@@ -123,6 +124,10 @@ def args(**kw):
 
 
 class FlowTest(unittest.TestCase):
+    def setUp(self):
+        focus, m.focused_key = m.focused_key, lambda png, lines: ("button", m.SUBMIT)
+        self.addCleanup(setattr, m, "focused_key", focus)
+
     def run_flow(self, screens, **kw):
         """screens: fixture names in order; '' is a screen OCR cannot read."""
         frames = iter(screens)
@@ -208,21 +213,21 @@ class FlowTest(unittest.TestCase):
         self.assertIn("Is the PIN right", out)
 
     def test_search(self):
-        code, keys, out, files = self.run_flow(["home", "search", "typed", "results"],
+        code, keys, out, files = self.run_flow(["home", "search", "typed", "typed", "results"],
                                                search="cat")
         self.assertEqual(code, 0)
-        self.assertEqual(keys, m.SEARCH_OPEN + m.SEARCH_SUBMIT)
+        self.assertEqual(keys, m.SEARCH_OPEN + ["KEYCODE_DPAD_CENTER"])  # focus already on SUCHEN
         self.assertEqual(self.texts, ["cat"])
         self.assertIn("First result: Try Not To Laugh Funniest Cats Compilation of Maximum", out)
         self.assertIn("04-results.png", files)
 
     def test_search_and_play(self):
-        code, keys, out, _ = self.run_flow(["home", "search", "typed", "results"],
+        code, keys, out, _ = self.run_flow(["home", "search", "typed", "typed", "results"],
                                            search="cat", play_first=True)
         self.assertEqual(code, 0)
         self.assertEqual(keys[-1], "KEYCODE_DPAD_CENTER")
         self.assertIn("Playing: Try Not To Laugh & Funniest Cats, Janinestoll", out)
-        self.assertEqual(self.naps, [m.PLAY_WAIT])
+        self.assertEqual(self.naps, [1.0, m.PLAY_WAIT])  # one 1 s look for the results, then play
 
     def test_search_bar_mismatch_is_not_submitted(self):
         code, keys, out, _ = self.run_flow(["home", "search", "typed"], search="dog")
@@ -253,7 +258,6 @@ class SearchPartsTest(unittest.TestCase):
     def test_key_plans(self):
         D, R, C, U = (f"KEYCODE_DPAD_{k}" for k in ("DOWN", "RIGHT", "CENTER", "UP"))
         self.assertEqual(m.SEARCH_OPEN, [U, C])
-        self.assertEqual(m.SEARCH_SUBMIT, [D] * 4 + [R] * 2 + [C])
 
     def test_bar_and_title(self):
         self.assertEqual(m.search_bar_text(lines("typed")), "cat")
@@ -309,6 +313,68 @@ class RealOcrTest(unittest.TestCase):
             if state == "pin":
                 self.assertGreaterEqual(
                     m.match_score("Alchemist", m.pin_screen_name(found)), m.MATCH_MIN)
+
+
+
+class PlainPlayerLayerTest(unittest.TestCase):
+    """Live 2026-11-26: white protected player layer, media session playing without a title."""
+    NO_TITLE = MEDIA.replace("state=3, position=1200", "state=3, position=46800300")
+
+    def dev(self, media):
+        dev = FakeDevice()
+        dev.run = lambda args, **kw: media
+        return dev
+
+    def test_back_only_for_plain_untitled_playback(self):
+        titled = self.dev(MEDIA)
+        untitled = self.dev(re.sub(r"(package=com.amazon.firetv.youtube[\s\S]*?description=).*",
+                                   r"\1null, null, null", MEDIA))
+        small, big = b"x" * 8146, b"x" * 1664418
+        self.assertTrue(m.plain_player_layer(untitled, small, []))
+        self.assertFalse(m.plain_player_layer(untitled, small, [(0, 0, 0, 0, "Suche")]))
+        self.assertFalse(m.plain_player_layer(untitled, big, []))
+        self.assertFalse(m.plain_player_layer(titled, small, []))
+        self.assertFalse(m.plain_player_layer(untitled, b"", []))
+
+
+
+class KeyboardFocusTest(unittest.TestCase):
+    """Real screenshots: YouTube keeps the keyboard focus between visits (2026-11-26)."""
+
+    def focus(self, name):
+        png = (OCR / f"{name}.png").read_bytes()
+        return m.focused_key(png, m.parse_ocr((OCR / f"{name}.txt").read_text(encoding="utf-8")))
+
+    def test_real_screens(self):
+        self.assertEqual(self.focus("focus-letter-b"), ("letter", 0, 1))
+        self.assertEqual(self.focus("focus-loeschen"), ("button", 1))
+        self.assertEqual(self.focus("focus-suchen"), ("button", m.SUBMIT))
+        self.assertEqual(self.focus("focus-suggestion"), ("suggestion", "cat tv"))
+
+    def test_no_keyboard_no_focus(self):
+        self.assertIsNone(m.focused_key(b"not a png", lines("home")))
+
+    def test_submit_moves_then_checks(self):
+        focus_seq = iter([("suggestion", "cat tv"), ("letter", 0, 1), ("button", 1), ("button", m.SUBMIT)])
+        dev = FakeDevice(iter(["a", "b", "c", "d"]))
+        old, m.focused_key = m.focused_key, lambda png, lines: next(focus_seq)
+        try:
+            ok, _ = m.submit_search(dev, lambda png: [], lambda s: None)
+        finally:
+            m.focused_key = old
+        D, R, C = (f"KEYCODE_DPAD_{k}" for k in ("DOWN", "RIGHT", "CENTER"))
+        self.assertTrue(ok)
+        self.assertEqual(dev.keys, [R] + [D] * 4 + [R] + [C])
+
+    def test_submit_never_presses_without_focus(self):
+        dev = FakeDevice(iter(["a"]))
+        old, m.focused_key = m.focused_key, lambda png, lines: None
+        try:
+            ok, reason = m.submit_search(dev, lambda png: [], lambda s: None)
+        finally:
+            m.focused_key = old
+        self.assertFalse(ok)
+        self.assertEqual(dev.keys, [])
 
 
 if __name__ == "__main__":
